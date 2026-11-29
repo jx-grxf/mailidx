@@ -99,6 +99,7 @@ impl Server {
 
     /// Mail's account addresses need one AppleScript round trip; fetch them while
     /// the client is still initializing so the first triage call does not wait.
+    /// This never launches Mail, see `addresses`.
     pub fn warm_up(&self) {
         let me = self.clone();
         tokio::spawn(async move {
@@ -172,12 +173,19 @@ impl Server {
         }
     }
 
+    /// Read tools must never launch Mail, so the live answer is only asked for while
+    /// Mail already runs; otherwise the addresses from its last answer are used.
     async fn addresses(&self) -> Vec<(String, Vec<String>)> {
         let mut guard = self.inner.my_addresses.lock().await;
-        if guard.is_none()
-            && let Ok(a) = script::account_addresses().await {
+        if guard.is_none() {
+            if script::mail_running().await
+                && let Ok(a) = script::account_addresses().await
+            {
                 *guard = Some(a);
+            } else {
+                *guard = script::cached_account_addresses();
             }
+        }
         guard.clone().unwrap_or_default()
     }
 
