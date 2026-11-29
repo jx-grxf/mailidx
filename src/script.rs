@@ -551,7 +551,30 @@ pub async fn check_mail(account: &str) -> Result<String> {
     .await
 }
 
-pub async fn account_addresses() -> Result<Vec<(String, Vec<String>)>> {
+pub type AccountAddresses = Vec<(String, Vec<String>)>;
+
+/// Asks whether Mail runs without sending it an Apple event, so Mail is not launched.
+pub async fn mail_running() -> bool {
+    Command::new("/usr/bin/osascript")
+        .args(["-e", r#"application id "com.apple.mail" is running"#])
+        .output()
+        .await
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "true")
+}
+
+fn addresses_cache_path() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(std::path::PathBuf::from(home).join("Library/Caches/mailidx/accounts.json"))
+}
+
+/// Account addresses from the last time Mail answered. Accounts rarely change, and
+/// this lets read tools work without launching Mail.
+pub fn cached_account_addresses() -> Option<AccountAddresses> {
+    let raw = std::fs::read(addresses_cache_path()?).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+pub async fn account_addresses() -> Result<AccountAddresses> {
     let out = run(
         r#"
     set res to ""
@@ -572,7 +595,7 @@ pub async fn account_addresses() -> Result<Vec<(String, Vec<String>)>> {
         &[],
     )
     .await?;
-    Ok(out
+    let out = out
         .lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| {
@@ -580,7 +603,16 @@ pub async fn account_addresses() -> Result<Vec<(String, Vec<String>)>> {
             let name = it.next().unwrap_or("").to_string();
             (name, it.map(|s| s.to_lowercase()).collect())
         })
-        .collect())
+        .collect::<AccountAddresses>();
+    if let Some(path) = addresses_cache_path()
+        && let Ok(json) = serde_json::to_vec(&out)
+    {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, json);
+    }
+    Ok(out)
 }
 
 pub async fn open_in_mail(r: &MsgRef) -> Result<String> {
