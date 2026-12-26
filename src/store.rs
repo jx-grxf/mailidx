@@ -697,9 +697,9 @@ impl Store {
                 .collect();
             labels.sort_by_key(|m| match m.role {
                 Role::Inbox => 0,
-                Role::Other if m.path.starts_with('[') => 3,
-                Role::Other => 2,
-                _ => 1,
+                _ if !m.path.starts_with('[') => 1,
+                Role::Other => 3,
+                _ => 2,
             });
             let addr = addr.unwrap_or_default();
             let ts = ts.unwrap_or(0);

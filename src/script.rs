@@ -122,6 +122,31 @@ pub async fn set_status(refs: &[MsgRef], field: &str, value: &str) -> Result<Str
     .await
 }
 
+/// Mail's flag index per message id, -1 without a flag. Its database keeps no readable colour.
+pub async fn flag_indexes(refs: &[MsgRef]) -> Result<std::collections::HashMap<i64, i64>> {
+    let mut args = Vec::new();
+    for r in refs {
+        r.push(&mut args);
+    }
+    let out = run(
+        r#"
+    set res to ""
+    tell application "Mail"
+        repeat with i from 1 to (count of argv) by 3
+            try
+                set m to my msg(item i of argv, item (i + 1) of argv, item (i + 2) of argv)
+                set res to res & (item (i + 2) of argv) & " " & (flag index of m) & linefeed
+            end try
+        end repeat
+    end tell
+    return res
+"#,
+        &args,
+    )
+    .await?;
+    Ok(out.lines().filter_map(|l| l.split_once(' ')).filter_map(|(a, b)| Some((a.parse().ok()?, b.trim().parse().ok()?))).collect())
+}
+
 pub async fn move_to(refs: &[MsgRef], account: &str, mailbox: &str) -> Result<String> {
     let mut args = vec![account.to_string(), mailbox.to_string()];
     for r in refs {

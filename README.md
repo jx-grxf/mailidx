@@ -41,6 +41,7 @@ An Apple Mail MCP server for macOS. It lets Claude, Codex or any other MCP clien
 - New mail, replies and forwards open Mail's own compose window, so your signature, the quoted original and forwarded attachments look exactly like they do when you click the button yourself.
 - Everything is saved as a draft unless the caller passes `send: true`.
 - Mark read or unread, flag with a color, move, junk, trash, create mailboxes, send or discard drafts, fetch new mail.
+- Every change is checked in Mail's index afterwards, and `undo` takes moves, trash, flags and read marks back.
 - Rename mailboxes. There is no permanent delete. Trash only.
 
 **Cleaning up**
@@ -115,7 +116,7 @@ When a newer release exists, the first tool result of a session carries a short 
 | `save_attachments`, `export_messages` | Attachments to disk, messages to `.eml`, `.md` or `.json` |
 | `stats`, `triage` | Volume and top senders; who waits for a reply |
 | `compose`, `reply`, `forward`, `drafts` | Write through Mail's own compose window, draft by default |
-| `update_messages` | Read, unread, flag, move, trash, junk, by ids or by filter in bulk |
+| `update_messages`, `undo` | Read, unread, flag, move, label, trash, junk, by ids or by filter in bulk; take a change back |
 | `unsubscribe` | List newsletters and leave them |
 | `create_mailbox`, `rename_mailbox`, `check_mail`, `open_in_mail` | Folders, fetch mail, show a message in Mail |
 | `index_status`, `update` | Search index state and rebuild; install a newer mailidx |

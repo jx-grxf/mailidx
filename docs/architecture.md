@@ -34,7 +34,7 @@ Links are ranked by words such as verify, confirm, activate, login, reset, revie
 Every change goes through Mail with AppleScript, run by `/usr/bin/osascript`. Values are handed over as arguments, never pasted into the script text.
 
 - A message is addressed by mailbox and id (`first message of <mailbox> whose id is N`). mailidx never scans a whole mailbox with `whose content contains …`; such scans made Mail restart.
-- `compose`, `reply` and `forward` open Mail's own window, so signature, quote and forwarded attachments are Mail's. The text goes in through the clipboard, which is saved before and restored afterwards with all its items and types. This is the only step that needs Accessibility, and it needs Mail to be the front app for about two seconds.
+- `compose`, `reply` and `forward` open Mail's own window, so signature, quote and forwarded attachments are Mail's. The text goes in through the clipboard, which is saved before and restored afterwards with all its items and types. This is the only step that needs Accessibility, and it needs Mail to be the front app while the text is pasted. The app you were in comes back right after.
 - Bulk changes are sent to Mail in blocks of 50 messages, so no single AppleScript call runs into mailidx's 45-second timeout.
 - Nothing is deleted for good. Setting the `deleted status` crashed Mail, so trash is the only way out.
 - Mailboxes can be created and renamed. Mail's scripting refuses to delete them.

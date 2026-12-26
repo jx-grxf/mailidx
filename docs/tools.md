@@ -152,6 +152,16 @@ Example: trash everything from one newsletter after leaving it.
 { "action": "trash", "filter": { "from": "news@shop.example" }, "dry_run": false }
 ```
 
+### Gmail
+
+Gmail has one copy of each message and a set of labels; the inbox is a label too. Mail's scripting can add a label but not take one off for good: the message leaves the inbox in Mail and comes back at the next sync. So `move` refuses Gmail messages that are in the inbox or under a label of yours, and changes nothing. `label` with `mailbox` adds a label, `trash` works as usual, and archiving is one click in Mail.
+
+The label "Notes" belongs to the Notes app. Mail hides what is in it, so it is refused as a target.
+
+### `undo`
+
+`update_messages` checks every change in Mail's index. The result says how many messages are `confirmed`, lists the rest as `unconfirmed_ids`, and carries an `undo_id`. `undo` with that id puts messages back into their mailbox or restores their read state or flag; without an id it lists the last 50 changes. A message moved or deleted since is skipped and named. Junk marks and added Gmail labels cannot be undone. A Gmail message back from the trash can take up to 45 seconds, because its labels have to be set again after Mail has synced.
+
 ## Mailboxes
 
 ### `create_mailbox`

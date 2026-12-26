@@ -21,7 +21,7 @@ use crate::script::{self, Kind, MsgRef, Outgoing};
 use crate::signature::Signatures;
 use crate::store::{Filter, MessageRow, Role, Store, category_id, format_addr, truncate_chars};
 use crate::time::{fmt_ts, now, parse_when};
-use crate::update;
+use crate::{undo, update};
 
 type ToolResult = std::result::Result<CallToolResult, ErrorData>;
 
@@ -539,9 +539,9 @@ pub struct UpdateArgs {
     pub dry_run: Option<bool>,
     /// With filter: refuse when more messages match (default 200, at most 2000).
     pub max: Option<usize>,
-    /// One of: mark_read, mark_unread, flag, unflag, flag_color, move, trash, junk, not_junk.
+    /// One of: mark_read, mark_unread, flag, unflag, flag_color, move, label, trash, junk, not_junk.
     pub action: String,
-    /// For move: target mailbox (role or path).
+    /// For move and label: target mailbox (role or path).
     pub mailbox: Option<String>,
     /// For move: target account, default the message's own account.
     pub account: Option<String>,
@@ -566,6 +566,12 @@ pub struct BulkFilter {
     pub flagged: Option<bool>,
     /// primary, transactions, updates, promotions.
     pub category: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+pub struct UndoArgs {
+    /// The undo_id that update_messages returned. Leave it out to list what can be undone.
+    pub undo_id: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -677,6 +683,51 @@ fn bulk_select(s: &mut Store, index: &Mutex<Index>, b: &BulkFilter) -> Result<Ve
     s.list(&f)
 }
 
+fn record_undo(
+    s: &Store,
+    action: &str,
+    changed: &HashMap<String, i64>,
+    previous: &HashMap<i64, MessageRow>,
+    globals: &HashMap<i64, i64>,
+    flags: &HashMap<i64, i64>,
+) -> Result<Option<String>> {
+    let mut items = Vec::new();
+    // An added label cannot be taken off again.
+    if action == "label" {
+        return Ok(None);
+    }
+    for (old, new) in changed {
+        let old: i64 = old.parse()?;
+        let (Some(row), Some(global_id)) = (previous.get(&old), globals.get(&old)) else { continue };
+        // Labels such as [Gmail]/Important are not a place to go back to.
+        let mailbox = match s.mailbox(row.mailbox_id) {
+            Some(stored) if row.mailbox.starts_with('[') => stored.path.clone(),
+            _ => row.mailbox.clone(),
+        };
+        let now_in = s.get(*new)?;
+        if action == "move" && !now_in.labels.is_empty() {
+            continue;
+        }
+        items.push(undo::Item {
+            global_id: *global_id,
+            account: row.account.clone(),
+            subject: row.subject.clone(),
+            mailbox,
+            labels: row.labels.clone(),
+            read: row.read,
+            flag: flags.get(&old).copied().unwrap_or(-1),
+            now_in: now_in.mailbox_id,
+        });
+    }
+    if items.is_empty() {
+        return Ok(None);
+    }
+    let at = now();
+    let id = format!("{at}-{}", items[0].global_id);
+    undo::add(undo::Entry { id: id.clone(), at, action: action.into(), items })?;
+    Ok(Some(id))
+}
+
 struct MoveTarget {
     id: i64,
     account: String,
@@ -707,29 +758,21 @@ fn move_target(s: &Store, target: &str, account: &str) -> Result<MoveTarget> {
 struct Check {
     id: i64,
     global_id: i64,
-    source: String,
-    dest: Option<(i64, String)>,
-}
-
-struct Relabel {
-    check: Check,
-    /// The target label and every user label the message had, except the one it leaves.
-    add: Vec<String>,
+    account: String,
+    dest: Option<i64>,
 }
 
 /// The message's current id once Mail's index shows the result of `action`.
 fn confirmed(s: &Store, action: &str, c: &Check) -> Option<i64> {
     match action {
-        "move" => {
-            let (dest, dest_path) = c.dest.as_ref()?;
-            let id = s.id_in_mailbox(c.global_id, *dest).ok()??;
-            let row = s.get(id).ok()?;
-            let left_behind = *dest_path != c.source && row.labels.contains(&c.source);
-            (!left_behind).then_some(id)
+        "move" | "label" => {
+            s.id_in_mailbox(c.global_id, c.dest?).ok()?
         }
         "trash" => s
-            .role_ids(&[Role::Trash])
-            .into_iter()
+            .mailboxes()
+            .iter()
+            .filter(|m| m.role == Role::Trash && m.account == c.account)
+            .map(|m| m.id)
             .find_map(|t| s.id_in_mailbox(c.global_id, t).ok().flatten()),
         _ => {
             let row = s.get(c.id).ok()?;
@@ -1533,7 +1576,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Change messages in Mail: mark_read, mark_unread, flag, unflag, flag_color (with color), move (with mailbox), trash, junk, not_junk. Takes a list of ids, or a filter for bulk clean-up (e.g. trash everything from one newsletter): a filter call is a dry run by default that reports the matches, then repeat with dry_run false.",
+        description = "Change messages in Mail: mark_read, mark_unread, flag, unflag, flag_color (with color), move (with mailbox), label (add a Gmail label, with mailbox), trash, junk, not_junk. Gmail messages cannot be moved out of the inbox or a label this way. Takes a list of ids, or a filter for bulk clean-up (e.g. trash everything from one newsletter): a filter call is a dry run by default that reports the matches, then repeat with dry_run false. The result carries an undo_id for the undo tool.",
         annotations(destructive_hint = true)
     )]
     async fn update_messages(&self, Parameters(a): Parameters<UpdateArgs>) -> ToolResult {
@@ -1571,19 +1614,27 @@ impl Server {
         // One stale id (moved or deleted since the agent saw it) must not block the rest.
         let mut missing: Vec<String> = Vec::new();
         let mut found_ids = Vec::new();
+        let mut previous: HashMap<i64, MessageRow> = HashMap::new();
+        let mut pinned = 0;
         for id in &ids {
             match self.msg_ref(*id).await {
-                Ok((mut r, row)) => {
-                    // Moved out of All Mail, a Gmail message would keep its inbox label.
-                    // [Gmail]/Sent Mail or /Important are not places a message is moved out of.
-                    if a.action == "move" && !row.labels.is_empty() && !row.mailbox.starts_with('[') {
-                        r.mailbox = row.mailbox.clone();
-                    }
-                    refs.push((r, row.account));
+                Ok((_, row)) if a.action == "move" && !row.labels.is_empty() && !row.mailbox.starts_with('[') => {
+                    pinned += 1;
+                }
+                Ok((r, row)) => {
+                    refs.push((r, row.account.clone()));
                     found_ids.push(*id);
+                    previous.insert(*id, row);
                 }
                 Err(e) => missing.push(format!("{e:#}")),
             }
+        }
+        if pinned > 0 {
+            // Mail shows such a move at once, but Google puts the message back at the next sync.
+            missing.push(format!(
+                "{pinned} Gmail message(s) left where they are: Mail's scripting cannot take a message out of the Gmail inbox or a label for good. \
+                 Use action label to add a label, trash to remove it, or let the user archive it in Mail."
+            ));
         }
         if refs.is_empty() {
             return fail(anyhow!("{}", missing.join("; ")));
@@ -1604,9 +1655,9 @@ impl Server {
         };
         // Each account has its own mailboxes, so "move to Archive" means a different one per account.
         let mut jobs: Vec<(Vec<MsgRef>, Option<MoveTarget>)> = Vec::new();
-        if a.action == "move" {
+        if matches!(a.action.as_str(), "move" | "label") {
             let Some(target) = a.mailbox.clone() else {
-                return fail(anyhow!("move needs a mailbox"));
+                return fail(anyhow!("{} needs a mailbox", a.action));
             };
             let mut groups: Vec<(String, Vec<MsgRef>)> = Vec::new();
             for (r, own) in refs {
@@ -1619,6 +1670,9 @@ impl Server {
             for (account, group) in groups {
                 let target = target.clone();
                 let t = tri!(self.with(move |s, _| move_target(s, &target, &account)).await);
+                if a.action == "label" && !t.is_label {
+                    return fail(anyhow!("'{}' is not a Gmail label; use move", t.path));
+                }
                 jobs.push((group, Some(t)));
             }
         } else {
@@ -1630,6 +1684,14 @@ impl Server {
             })
             .await
         );
+        let mut flags: HashMap<i64, i64> = HashMap::new();
+        if a.action.contains("flag") {
+            for (group, _) in &jobs {
+                for chunk in group.chunks(CHUNK) {
+                    flags.extend(tri!(script::flag_indexes(chunk).await));
+                }
+            }
+        }
         let mut done = 0usize;
         let mut errors: Vec<String> = missing;
         'jobs: for (group, dest) in &jobs {
@@ -1643,9 +1705,9 @@ impl Server {
                     "not_junk" => script::set_status(chunk, "junk", "false").await,
                     "flag_color" => script::set_status(chunk, "flag_color", &flag_color.to_string()).await,
                     "trash" => script::trash(chunk).await,
-                    "move" => {
-                        let d = dest.as_ref().expect("move resolves its destination first");
-                        self.move_chunk(chunk, d).await
+                    "move" | "label" => {
+                        let d = dest.as_ref().expect("resolved above");
+                        script::move_to(chunk, &d.account, &d.path).await
                     }
                     other => return fail(anyhow!("unknown action '{other}'")),
                 };
@@ -1672,14 +1734,24 @@ impl Server {
                     Some(Check {
                         id: r.id,
                         global_id: *before.get(&r.id)?,
-                        source: r.mailbox.clone(),
-                        dest: dest.as_ref().map(|d| (d.id, d.path.clone())),
+                        account: previous.get(&r.id)?.account.clone(),
+                        dest: dest.as_ref().map(|d| d.id),
                     })
                 })
                 .collect();
             if let Some((new_ids, unconfirmed)) = self.confirm(&a.action, checks).await {
                 if a.action == "move" {
                     result["new_ids"] = json!(new_ids);
+                }
+                let action = a.action.clone();
+                let changed = new_ids.clone();
+                let undo_id = self
+                    .with(move |s, _| record_undo(s, &action, &changed, &previous, &before, &flags))
+                    .await;
+                match undo_id {
+                    Ok(Some(id)) => result["undo_id"] = json!(id),
+                    Ok(None) => {}
+                    Err(e) => result["undo_error"] = json!(format!("{e:#}")),
                 }
                 result["confirmed"] = json!(new_ids.len());
                 if !unconfirmed.is_empty() {
@@ -1689,6 +1761,43 @@ impl Server {
             }
         }
         ok(&result)
+    }
+
+    #[tool(
+        description = "Undo an update_messages call by its undo_id: puts messages back into their mailbox (a trashed Gmail message can take up to 45 seconds to get its labels back), or restores their read state or flag. Without undo_id it lists the last changes. junk and not_junk are not covered.",
+        annotations(destructive_hint = true)
+    )]
+    async fn undo(&self, Parameters(a): Parameters<UndoArgs>) -> ToolResult {
+        let entries = undo::load();
+        let Some(id) = a.undo_id else {
+            let list: Vec<_> = entries
+                .iter()
+                .rev()
+                .map(|e| json!({
+                    "undo_id": e.id, "at": fmt_ts(e.at), "action": e.action, "messages": e.items.len(),
+                    "subjects": e.items.iter().take(3).map(|i| &i.subject).collect::<Vec<_>>(),
+                }))
+                .collect();
+            return ok(&list);
+        };
+        let Some(entry) = entries.into_iter().find(|e| e.id == id) else {
+            return fail(anyhow!("nothing to undo under '{id}'; call undo without undo_id to see the last changes"));
+        };
+        let total = entry.items.len();
+        let labelled: Vec<undo::Item> = entry.items.iter().filter(|i| !i.labels.is_empty()).cloned().collect();
+        let (mut left, mut errors) = (Vec::new(), Vec::new());
+        for item in entry.items {
+            if let Err(e) = self.restore(&entry.action, &item).await {
+                errors.push(format!("{}: {e:#}", item.subject));
+                left.push(item);
+            }
+        }
+        let restored = total - left.len();
+        if entry.action == "trash" && !labelled.is_empty() && restored > 0 {
+            errors.extend(self.relabel(&labelled).await);
+        }
+        tri!(undo::shrink(&entry.id, left));
+        ok(&json!({ "undone": entry.action, "restored": restored, "requested": total, "errors": errors }))
     }
 
     #[tool(
@@ -2142,94 +2251,102 @@ impl Server {
         ))
     }
 
-    /// Mail only adds a Gmail label when it moves a message to one, so the message would stay in
-    /// the inbox. Moving it to All Mail drops its labels; the target and the others are added after.
-    async fn move_chunk(&self, chunk: &[MsgRef], target: &MoveTarget) -> Result<String> {
-        if !target.is_label {
-            return script::move_to(chunk, &target.account, &target.path).await;
-        }
-        let ids: Vec<i64> = chunk.iter().map(|r| r.id).collect();
-        let rows = self
-            .with(move |s, _| {
-                ids.iter()
-                    .map(|id| {
-                        let row = s.get(*id)?;
-                        let stored = s.mailbox(row.mailbox_id).ok_or_else(|| anyhow!("mailbox missing"))?;
-                        Ok((s.global_id(*id)?, row.labels, stored.id, stored.path.clone()))
-                    })
-                    .collect::<Result<Vec<_>>>()
-            })
-            .await?;
-        let (mut direct, mut done, mut errors) = (Vec::new(), 0usize, String::new());
-        let mut relabel: HashMap<(i64, String), Vec<Relabel>> = HashMap::new();
-        for (r, (global_id, labels, stored_id, stored)) in chunk.iter().zip(rows) {
-            if r.mailbox == stored || r.mailbox == target.path {
-                direct.push(r.clone());
-                continue;
-            }
-            let mut add = vec![target.path.clone()];
-            add.extend(labels.into_iter().filter(|l| *l != r.mailbox && *l != target.path && !l.starts_with('[')));
-            let check = Check { id: r.id, global_id, source: r.mailbox.clone(), dest: Some((stored_id, stored.clone())) };
-            relabel.entry((stored_id, stored)).or_default().push(Relabel { check, add });
-        }
-        let mut tally = |out: String| {
-            let (n, rest) = out.split_once('\n').unwrap_or((&out, ""));
-            errors.push_str(rest);
-            n.trim().parse::<usize>().unwrap_or(0)
-        };
-        if !direct.is_empty() {
-            done += tally(script::move_to(&direct, &target.account, &target.path).await?);
-        }
-        for ((stored_id, stored), items) in relabel {
-            let account = &target.account;
-            let refs: Vec<MsgRef> = items
-                .iter()
-                .map(|i| MsgRef { account: account.clone(), mailbox: i.check.source.clone(), id: i.check.id })
-                .collect();
-            tally(script::move_to(&refs, account, &stored).await?);
-            self.confirm("move", items.iter().map(|i| i.check.clone()).collect()).await;
-            let mut wanted: Vec<(i64, String)> =
-                items.iter().flat_map(|i| i.add.iter().map(|l| (i.check.global_id, l.clone()))).collect();
-            // While Gmail syncs the first step, Mail may replace the message under a new id and
-            // lose a label set meanwhile. Adding one twice is harmless, so check and repeat.
-            for attempt in 0..3 {
-                if attempt > 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-                }
-                let batch = wanted.clone();
-                let missing = self
-                    .with(move |s, _| {
-                        let mut out = Vec::new();
-                        for (global_id, label) in batch {
-                            let Some(id) = s.id_in_mailbox(global_id, stored_id)? else { continue };
-                            if !s.get(id)?.labels.contains(&label) {
-                                out.push((global_id, label, id));
+    /// A Gmail message back from the trash shows its label at first and loses it when Mail syncs.
+    /// Set again after that, the label stays, so this waits for the loss.
+    async fn relabel(&self, items: &[undo::Item]) -> Vec<String> {
+        let mut errors = Vec::new();
+        let mut open: Vec<undo::Item> = items.to_vec();
+        let _ = script::check_mail(&items[0].account).await;
+        for _ in 0..15 {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            let mut waiting = Vec::new();
+            for item in open {
+                match self.missing_labels(&item).await {
+                    Ok((_, missing)) if missing.is_empty() => waiting.push(item),
+                    Ok((r, missing)) => {
+                        for label in missing {
+                            if let Err(e) = script::move_to(std::slice::from_ref(&r), &r.account, &label).await {
+                                errors.push(format!("{}: restored, but not its label {label}: {e:#}", item.subject));
                             }
                         }
-                        Ok(out)
-                    })
-                    .await?;
-                if missing.is_empty() {
-                    break;
-                }
-                let mut by_label: HashMap<String, Vec<MsgRef>> = HashMap::new();
-                for (_, label, id) in &missing {
-                    by_label.entry(label.clone()).or_default().push(MsgRef {
-                        account: account.clone(),
-                        mailbox: stored.clone(),
-                        id: *id,
-                    });
-                }
-                for (label, refs) in by_label {
-                    let n = tally(script::move_to(&refs, account, &label).await?);
-                    if attempt == 0 && label == target.path {
-                        done += n;
                     }
+                    Err(e) => errors.push(format!("{}: restored, but its labels are unknown: {e:#}", item.subject)),
                 }
-                wanted = missing.into_iter().map(|(g, l, _)| (g, l)).collect();
+            }
+            open = waiting;
+            if open.is_empty() {
+                break;
             }
         }
-        Ok(format!("{done}\n{errors}"))
+        errors
+    }
+
+    async fn missing_labels(&self, item: &undo::Item) -> Result<(MsgRef, Vec<String>)> {
+        let it = item.clone();
+        self.with(move |s, _| {
+            let (id, mailbox) = s
+                .mailboxes()
+                .iter()
+                .filter(|m| m.account == it.account && !s.is_label(m.id) && m.role != Role::Trash)
+                .find_map(|m| Some((s.id_in_mailbox(it.global_id, m.id).ok()??, m.path.clone())))
+                .ok_or_else(|| anyhow!("message not found"))?;
+            let has = s.get(id)?.labels;
+            let missing = it.labels.iter().filter(|l| !l.starts_with('[') && !has.contains(l)).cloned().collect();
+            Ok((MsgRef { account: it.account.clone(), mailbox, id }, missing))
+        })
+        .await
+    }
+
+    async fn restore(&self, action: &str, item: &undo::Item) -> Result<()> {
+        let it = item.clone();
+        let (id, holder, back) = self
+            .with(move |s, _| {
+                let id = s
+                    .id_in_mailbox(it.global_id, it.now_in)?
+                    .ok_or_else(|| anyhow!("it was moved or deleted since"))?;
+                let holder = s.mailbox(it.now_in).ok_or_else(|| anyhow!("mailbox missing"))?;
+                let account = if holder.local { String::new() } else { holder.account.clone() };
+                Ok((id, MsgRef { account, mailbox: holder.path.clone(), id }, move_target(s, &it.mailbox, &it.account)))
+            })
+            .await?;
+        let check = |action: &'static str, dest: Option<i64>| {
+            let check = Check {
+                id,
+                global_id: item.global_id,
+                account: item.account.clone(),
+                dest,
+            };
+            self.confirm(action, vec![check])
+        };
+        let applied = |out: String| -> Result<()> {
+            let (n, errs) = out.split_once('\n').unwrap_or((&out, ""));
+            if n.trim() == "1" { Ok(()) } else { bail!("{}", errs.trim()) }
+        };
+        let one = std::slice::from_ref(&holder);
+        let result = match action {
+            "mark_read" | "mark_unread" => {
+                applied(script::set_status(one, "read", &item.read.to_string()).await?)?;
+                check(if item.read { "mark_read" } else { "mark_unread" }, None).await
+            }
+            "flag" | "unflag" | "flag_color" => {
+                if item.flag < 0 {
+                    applied(script::set_status(one, "flagged", "false").await?)?;
+                    check("unflag", None).await
+                } else {
+                    applied(script::set_status(one, "flag_color", &item.flag.to_string()).await?)?;
+                    check("flag", None).await
+                }
+            }
+            _ => {
+                let back = back?;
+                applied(script::move_to(one, &back.account, &back.path).await?)?;
+                check("move", Some(back.id)).await
+            }
+        };
+        match result {
+            Some((_, open)) if !open.is_empty() => bail!("Mail accepted it, but its index does not show it yet"),
+            _ => Ok(()),
+        }
     }
 
     /// Waits up to ~4 s until Mail's own index shows the change. Returns old id → current id
