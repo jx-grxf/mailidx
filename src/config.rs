@@ -10,6 +10,8 @@ pub struct Config {
     pub update_check: bool,
     /// Refuse every tool call that would send mail; drafts still work.
     pub send_locked: bool,
+    /// Offer only tools that leave mail unchanged.
+    pub read_only: bool,
     /// Account names whose mail no tool may see or touch.
     pub hidden_accounts: Vec<String>,
     /// Mailbox paths ("Privat", "Business/Kunden") or "Account/Path"; children are hidden too.
@@ -23,6 +25,7 @@ impl Default for Config {
         Config {
             update_check: true,
             send_locked: false,
+            read_only: false,
             hidden_accounts: Vec::new(),
             hidden_mailboxes: Vec::new(),
             index_path: None,
@@ -33,6 +36,7 @@ impl Default for Config {
 pub const KEYS: &[(&str, &str)] = &[
     ("update_check", "true/false: check GitHub once a day for a newer release"),
     ("send_locked", "true/false: tools may only save drafts, never send or unsubscribe"),
+    ("read_only", "true/false: only offer tools that leave your mail unchanged"),
     ("hidden_accounts", "comma-separated account names that no tool sees"),
     ("hidden_mailboxes", "comma-separated mailbox paths (or Account/Path) that no tool sees"),
     ("index_path", "path of the search index file (empty = default)"),
@@ -59,13 +63,18 @@ impl Config {
         }
     }
 
-    /// The server must keep running with a broken settings file, so it falls back
-    /// to the defaults and says why on stderr.
+    /// The server must keep running with a broken settings file, so it falls back to the
+    /// defaults and says why on stderr. The file may have locked writing, so it stays locked.
     pub fn load_or_default() -> Config {
         Config::load().unwrap_or_else(|e| {
-            eprintln!("mailidx: {e:#}; using default settings");
-            Config::default()
+            eprintln!("mailidx: {e:#}; using default settings, read-only until this is fixed");
+            Config { read_only: true, send_locked: true, ..Config::default() }
         })
+    }
+
+    /// `MAILIDX_READ_ONLY=1` in one MCP client's settings limits that client alone.
+    pub fn is_read_only(&self) -> bool {
+        self.read_only || std::env::var("MAILIDX_READ_ONLY").is_ok_and(|v| parse_bool(&v).unwrap_or(true))
     }
 
     pub fn save(&self) -> Result<PathBuf> {
@@ -81,6 +90,7 @@ impl Config {
         Ok(match key {
             "update_check" => self.update_check.to_string(),
             "send_locked" => self.send_locked.to_string(),
+            "read_only" => self.read_only.to_string(),
             "hidden_accounts" => self.hidden_accounts.join(", "),
             "hidden_mailboxes" => self.hidden_mailboxes.join(", "),
             "index_path" => self.index_path.clone().unwrap_or_default(),
@@ -95,6 +105,7 @@ impl Config {
         match key {
             "update_check" => self.update_check = parse_bool(value)?,
             "send_locked" => self.send_locked = parse_bool(value)?,
+            "read_only" => self.read_only = parse_bool(value)?,
             "hidden_accounts" => self.hidden_accounts = list(),
             "hidden_mailboxes" => self.hidden_mailboxes = list(),
             "index_path" => {

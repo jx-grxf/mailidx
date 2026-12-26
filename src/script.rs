@@ -122,6 +122,31 @@ pub async fn set_status(refs: &[MsgRef], field: &str, value: &str) -> Result<Str
     .await
 }
 
+/// Mail's flag index per message id, -1 without a flag. Its database keeps no readable colour.
+pub async fn flag_indexes(refs: &[MsgRef]) -> Result<std::collections::HashMap<i64, i64>> {
+    let mut args = Vec::new();
+    for r in refs {
+        r.push(&mut args);
+    }
+    let out = run(
+        r#"
+    set res to ""
+    tell application "Mail"
+        repeat with i from 1 to (count of argv) by 3
+            try
+                set m to my msg(item i of argv, item (i + 1) of argv, item (i + 2) of argv)
+                set res to res & (item (i + 2) of argv) & " " & (flag index of m) & linefeed
+            end try
+        end repeat
+    end tell
+    return res
+"#,
+        &args,
+    )
+    .await?;
+    Ok(out.lines().filter_map(|l| l.split_once(' ')).filter_map(|(a, b)| Some((a.parse().ok()?, b.trim().parse().ok()?))).collect())
+}
+
 pub async fn move_to(refs: &[MsgRef], account: &str, mailbox: &str) -> Result<String> {
     let mut args = vec![account.to_string(), mailbox.to_string()];
     for r in refs {
@@ -291,7 +316,30 @@ on findWebArea(el, depth)
     return missing value
 end findWebArea
 
+on frontPid()
+    return (current application's NSWorkspace's sharedWorkspace()'s frontmostApplication()'s processIdentifier()) as integer
+end frontPid
+
+on bringBack(pid)
+    try
+        tell application "System Events" to set frontmost of (first process whose unix id is pid) to true
+    end try
+end bringBack
+
+-- Mail keeps Paste disabled while another app is in front, so it comes forward for
+-- the paste only and the app the user was in returns right after.
 on pasteIntoMail(subj)
+    set userApp to my frontPid()
+    try
+        my pasteInFront(subj)
+        my bringBack(userApp)
+    on error e
+        my bringBack(userApp)
+        error e
+    end try
+end pasteIntoMail
+
+on pasteInFront(subj)
     tell application "Mail" to activate
     tell application "System Events" to tell process "Mail"
         set cw to missing value
@@ -329,8 +377,8 @@ on pasteIntoMail(subj)
         if not (enabled of pasteItem) then error "Mail's Paste menu item is disabled; nothing was pasted"
         perform action "AXPress" of pasteItem
     end tell
-    delay 1.0
-end pasteIntoMail
+    delay 0.6
+end pasteInFront
 
 on closeAsDraft(subj)
     tell application "System Events" to tell process "Mail"
@@ -551,7 +599,34 @@ pub async fn check_mail(account: &str) -> Result<String> {
     .await
 }
 
-pub async fn account_addresses() -> Result<Vec<(String, Vec<String>)>> {
+pub type AccountAddresses = Vec<(String, Vec<String>)>;
+
+/// Asks whether Mail runs without sending it an Apple event, so Mail is not launched.
+pub async fn mail_running() -> bool {
+    Command::new("/usr/bin/osascript")
+        .args(["-e", r#"application id "com.apple.mail" is running"#])
+        .output()
+        .await
+        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "true")
+}
+
+pub async fn accessibility() -> Result<bool> {
+    Ok(run(r#"tell application "System Events" to return UI elements enabled"#, &[]).await? == "true")
+}
+
+fn addresses_cache_path() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(std::path::PathBuf::from(home).join("Library/Caches/mailidx/accounts.json"))
+}
+
+/// Account addresses from the last time Mail answered. Accounts rarely change, and
+/// this lets read tools work without launching Mail.
+pub fn cached_account_addresses() -> Option<AccountAddresses> {
+    let raw = std::fs::read(addresses_cache_path()?).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+pub async fn account_addresses() -> Result<AccountAddresses> {
     let out = run(
         r#"
     set res to ""
@@ -572,7 +647,7 @@ pub async fn account_addresses() -> Result<Vec<(String, Vec<String>)>> {
         &[],
     )
     .await?;
-    Ok(out
+    let out = out
         .lines()
         .filter(|l| !l.trim().is_empty())
         .map(|l| {
@@ -580,7 +655,16 @@ pub async fn account_addresses() -> Result<Vec<(String, Vec<String>)>> {
             let name = it.next().unwrap_or("").to_string();
             (name, it.map(|s| s.to_lowercase()).collect())
         })
-        .collect())
+        .collect::<AccountAddresses>();
+    if let Some(path) = addresses_cache_path()
+        && let Ok(json) = serde_json::to_vec(&out)
+    {
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, json);
+    }
+    Ok(out)
 }
 
 pub async fn open_in_mail(r: &MsgRef) -> Result<String> {

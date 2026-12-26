@@ -32,12 +32,9 @@ install -m 755 "$tmp/mailidx" "$bin_dir/mailidx"
 echo "Installed $("$bin_dir/mailidx" --version) to $bin_dir/mailidx"
 echo
 
-"$bin_dir/mailidx" doctor || true
-
 cat <<MSG
-
-Register it with Claude Code:
-  claude mcp add --scope user mail -- $bin_dir/mailidx
+Next, check permissions and add it to Claude, Codex or Cursor:
+  $bin_dir/mailidx setup
 
 Other MCP clients: run $bin_dir/mailidx as a stdio server with no arguments.
 MSG

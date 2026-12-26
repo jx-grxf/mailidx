@@ -5,13 +5,13 @@ mod extract;
 mod fts;
 mod ical;
 mod script;
+mod setup;
 mod signature;
 mod store;
 mod time;
 mod tools;
+mod undo;
 mod update;
-
-use std::time::Instant;
 
 use anyhow::Result;
 use rmcp::ServiceExt;
@@ -20,9 +20,10 @@ const HELP: &str = "mailidx — fast Apple Mail MCP server
 
 Usage:
   mailidx                 run the MCP server on stdio (what MCP clients call)
+  mailidx setup           check permissions and add mailidx to Claude, Codex or Cursor
   mailidx index           update the full-text index and print stats
   mailidx index --rebuild rebuild the index from scratch
-  mailidx search <query>  search from the terminal (JSON lines)
+  mailidx search <query>  search from the terminal (--json or a pipe gives JSON lines)
   mailidx status [--json] version, update, Mail and index state, settings
   mailidx update [--check] install the latest release (--check only looks)
   mailidx config          show settings; also: get <key>, set <key> <value>, unset <key>, path
@@ -36,8 +37,9 @@ async fn main() -> Result<()> {
     match args.first().map(String::as_str) {
         None | Some("serve") => serve().await,
         Some("index") => index(args.iter().any(|a| a == "--rebuild")),
-        Some("search") => search(&args[1..].join(" ")),
-        Some("doctor") => doctor().await,
+        Some("search") => cli::search(&args[1..]),
+        Some("doctor") => setup::doctor().await,
+        Some("setup") => setup::setup().await,
         Some("status") => cli::status(args.iter().any(|a| a == "--json")),
         Some("update") => cli::update(args.iter().any(|a| a == "--check")),
         Some("config") => cli::config(&args[1..]),
@@ -70,56 +72,5 @@ fn index(rebuild: bool) -> Result<()> {
     let mut idx = fts::Index::open()?;
     let mut store = store::Store::open()?;
     let stats = if rebuild { idx.rebuild(&mut store)? } else { idx.sync(&mut store)? };
-    println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "sync": stats, "index": idx.status()? }))?);
-    Ok(())
-}
-
-fn search(q: &str) -> Result<()> {
-    let t0 = Instant::now();
-    let mut idx = fts::Index::open()?;
-    let mut store = store::Store::open()?;
-    idx.sync(&mut store)?;
-    let hits = idx.search(q, false, false, 50)?;
-    let ids: Vec<i64> = hits.iter().map(|h| h.id).collect();
-    let rows = store.list(&store::Filter { ids: Some(ids.clone()), ..Default::default() })?;
-    for id in ids {
-        if let Some(r) = rows.iter().find(|r| r.id == id) {
-            println!("{}", serde_json::to_string(r)?);
-        }
-    }
-    eprintln!("{} hits in {:.1} ms", hits.len(), t0.elapsed().as_secs_f64() * 1000.0);
-    Ok(())
-}
-
-async fn doctor() -> Result<()> {
-    let mut ok = true;
-    match store::Store::open() {
-        Ok(s) => {
-            let (_, n) = s.fingerprint()?;
-            println!("✓ Mail index: {} ({n} messages, {} mailboxes)", s.mail_root.display(), s.mailboxes().len());
-        }
-        Err(e) => {
-            ok = false;
-            println!("✗ Mail index: {e:#}");
-            println!("  Give Full Disk Access to your terminal or MCP client: System Settings → Privacy & Security → Full Disk Access.");
-        }
-    }
-    match fts::Index::open().and_then(|i| i.status()) {
-        Ok(st) => println!("✓ Search index: {} ({} documents)", st.path, st.documents),
-        Err(e) => {
-            ok = false;
-            println!("✗ Search index: {e:#}");
-        }
-    }
-    match script::account_addresses().await {
-        Ok(a) => println!("✓ Mail automation: {} account(s)", a.len()),
-        Err(e) => {
-            ok = false;
-            println!("✗ Mail automation: {e:#}");
-        }
-    }
-    if !ok {
-        std::process::exit(1);
-    }
-    Ok(())
+    cli::index_report(&stats, &idx.status()?)
 }

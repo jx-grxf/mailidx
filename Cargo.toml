@@ -1,6 +1,6 @@
 [package]
 name = "mailidx"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 description = "Fast Apple Mail MCP server for macOS: reads Mail's own index directly, full-text search in milliseconds"
 license = "MIT"
@@ -25,7 +25,7 @@ rmcp = { version = "3.8.0", features = ["server", "transport-io", "macros"] }
 rusqlite = { version = "0.41", features = ["bundled"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "process", "time", "sync"] }
 toml = "1.1.8"
 unicode-normalization = "0.1"

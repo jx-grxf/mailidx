@@ -130,7 +130,7 @@ pub fn html_to_text(html: &str) -> String {
             }
         } else if c == '&' {
             let rest = &html[i..];
-            if let Some(semi) = rest[..rest.len().min(10)].find(';') {
+            if let Some(semi) = rest.bytes().take(10).position(|b| b == b';') {
                 let ent = &rest[1..semi];
                 let rep = match ent {
                     "nbsp" => Some(" ".to_string()),
@@ -318,6 +318,11 @@ mod tests {
             "<html><head><style>p{}</style></head><body><p>Hallo&nbsp;Welt</p><div>Gr&uuml;&szlig;e &amp; mehr</div></body></html>",
         );
         assert_eq!(t, "Hallo Welt\n\nGrüße & mehr");
+    }
+
+    #[test]
+    fn ampersand_before_multibyte_char() {
+        assert_eq!(html_to_text("<p>&12345678’ &amp; mehr</p>"), "&12345678’ & mehr");
     }
 
     #[test]

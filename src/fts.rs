@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use rayon::prelude::*;
-use rusqlite::{Connection, params};
+use rusqlite::{OptionalExtension, Connection, params};
 use serde::Serialize;
 
 use crate::emlx;
@@ -35,11 +35,6 @@ pub struct IndexStatus {
     pub documents: i64,
     pub without_body: i64,
     pub size_bytes: u64,
-}
-
-pub struct Hit {
-    pub id: i64,
-    pub snippet: String,
 }
 
 struct Doc {
@@ -218,21 +213,31 @@ impl Index {
         Ok(s)
     }
 
-    pub fn search(&self, query: &str, raw: bool, any: bool, limit: usize) -> Result<Vec<Hit>> {
+    /// Every matching message, best match first.
+    pub fn search(&self, query: &str, raw: bool, any: bool) -> Result<Vec<i64>> {
         let q = if raw { query.to_string() } else { build_query(query, any) };
         if q.is_empty() {
             return Ok(Vec::new());
         }
+        let mut st = self
+            .conn
+            .prepare_cached("SELECT rowid FROM fts WHERE fts MATCH ? ORDER BY bm25(fts, 6.0, 3.0, 1.5, 1.0, 2.0)")?;
+        let rows = st.query_map([&q], |r| r.get(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>().with_context(|| format!("bad search query: {q}"))
+    }
+
+    /// The matching passage of each message in `ids`; only for what is shown, as it reads the text.
+    pub fn snippets(&self, query: &str, raw: bool, any: bool, ids: &[i64]) -> Result<HashMap<i64, String>> {
+        let q = if raw { query.to_string() } else { build_query(query, any) };
         let mut st = self.conn.prepare_cached(
-            "SELECT rowid, snippet(fts, 3, '«', '»', '…', 14)
-             FROM fts WHERE fts MATCH ?
-             ORDER BY bm25(fts, 6.0, 3.0, 1.5, 1.0, 2.0) LIMIT ?",
+            "SELECT snippet(fts, 3, '«', '»', '…', 14) FROM fts WHERE fts MATCH ? AND rowid = ?",
         )?;
-        let rows = st.query_map(params![q, limit as i64], |r| {
-            Ok(Hit { id: r.get(0)?, snippet: r.get::<_, Option<String>>(1)?.unwrap_or_default() })
-        })?;
-        rows.collect::<std::result::Result<Vec<_>, _>>()
-            .with_context(|| format!("bad search query: {q}"))
+        let mut out = HashMap::new();
+        for id in ids {
+            let text: Option<String> = st.query_row(params![q, id], |r| r.get(0)).optional()?.flatten();
+            out.insert(*id, text.unwrap_or_default());
+        }
+        Ok(out)
     }
 
     pub fn status(&self) -> Result<IndexStatus> {

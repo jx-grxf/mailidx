@@ -24,6 +24,7 @@ An Apple Mail MCP server for macOS. It lets Claude, Codex or any other MCP clien
 - Full-text search over subject, sender, recipients, body and attachment names with a local SQLite FTS5 index. Prefix matching, `"exact phrases"`, `-exclusions`, and umlauts match with or without accents (`Muller` finds `Müller`).
 - If no message contains every word, the search retries with any word and says so in the result.
 - The index stays current on its own: FSEvents reports every change to Mail's index, and new mail is searchable about a second later.
+- Several accounts side by side, Gmail included: its labels work like mailboxes, so inbox, sent mail and your own labels can be listed, searched and counted.
 - Whole threads across mailboxes, raw source for header checks, attachments saved to disk, export to `.eml`, Markdown or JSON.
 - Apple Intelligence categories (primary, transactions, updates, promotions) and the "important" mark, as Mail assigned them on this Mac.
 - `triage` lists mail from real people you have not answered, and mail you sent that got no reply.
@@ -40,6 +41,7 @@ An Apple Mail MCP server for macOS. It lets Claude, Codex or any other MCP clien
 - New mail, replies and forwards open Mail's own compose window, so your signature, the quoted original and forwarded attachments look exactly like they do when you click the button yourself.
 - Everything is saved as a draft unless the caller passes `send: true`.
 - Mark read or unread, flag with a color, move, junk, trash, create mailboxes, send or discard drafts, fetch new mail.
+- Every change is checked in Mail's index afterwards, and `undo` takes moves, trash, flags and read marks back.
 - Rename mailboxes. There is no permanent delete. Trash only.
 
 **Cleaning up**
@@ -56,9 +58,17 @@ Your mail never leaves the Mac. mailidx itself only talks to GitHub to check for
 curl -fsSL https://raw.githubusercontent.com/jx-grxf/mailidx/main/install.sh | sh
 ```
 
-The script puts a universal binary (Apple silicon and Intel) into `~/.local/bin`, checks permissions with `mailidx doctor` and prints the command to register the server.
+The script puts a universal binary (Apple silicon and Intel) into `~/.local/bin`. Then run the assistant:
 
-Register it with Claude Code:
+```sh
+~/.local/bin/mailidx setup
+```
+
+It checks the permissions and opens the right page in System Settings where one is missing, builds the search index and offers to add mailidx to Claude Code, Codex, Claude Desktop and Cursor. It asks before each change.
+
+With Homebrew instead: `brew install jx-grxf/tap/mailidx`, then `mailidx setup`.
+
+By hand, for Claude Code:
 
 ```sh
 claude mcp add --scope user mail -- ~/.local/bin/mailidx
@@ -88,6 +98,7 @@ Settings live in `~/.config/mailidx/config.toml`. Change them with `mailidx conf
 | Key | Default | What it does |
 |---|---|---|
 | `send_locked` | `false` | Tools can only save drafts. `send: true`, `drafts send` and `unsubscribe` are refused. |
+| `read_only` | `false` | Only offers tools that leave your mail unchanged. `MAILIDX_READ_ONLY=1` in one client's settings does the same for that client alone. |
 | `hidden_accounts` | none | Account names no tool can see, comma-separated. |
 | `hidden_mailboxes` | none | Mailbox paths such as `Privat` or `iCloud/Business/Clients`, including their subfolders. Hidden mail is not indexed and cannot be opened by id. |
 | `update_check` | `true` | Ask GitHub at most once a day whether a newer release exists. |
@@ -97,7 +108,7 @@ Settings live in `~/.config/mailidx/config.toml`. Change them with `mailidx conf
 
 ## Updates
 
-`mailidx update` downloads the latest release, checks it against the published SHA-256 checksum, makes sure it starts and replaces the binary in place. `mailidx update --check` only looks.
+Installed with Homebrew, mailidx is updated by `brew upgrade mailidx`. Otherwise `mailidx update` downloads the latest release, checks it against the published SHA-256 checksum, makes sure it starts and replaces the binary in place. `mailidx update --check` only looks.
 
 When a newer release exists, the first tool result of a session carries a short note, so the agent can tell you. The `update` tool installs it from inside the MCP client if you agree. In both cases the client has to reconnect mailidx afterwards.
 
@@ -113,7 +124,7 @@ When a newer release exists, the first tool result of a session carries a short 
 | `save_attachments`, `export_messages` | Attachments to disk, messages to `.eml`, `.md` or `.json` |
 | `stats`, `triage` | Volume and top senders; who waits for a reply |
 | `compose`, `reply`, `forward`, `drafts` | Write through Mail's own compose window, draft by default |
-| `update_messages` | Read, unread, flag, move, trash, junk, by ids or by filter in bulk |
+| `update_messages`, `undo` | Read, unread, flag, move, label, trash, junk, by ids or by filter in bulk; take a change back |
 | `unsubscribe` | List newsletters and leave them |
 | `create_mailbox`, `rename_mailbox`, `check_mail`, `open_in_mail` | Folders, fetch mail, show a message in Mail |
 | `index_status`, `update` | Search index state and rebuild; install a newer mailidx |
@@ -134,6 +145,20 @@ Measured on an M5 Pro with macOS 27.2 and 694 messages in one iCloud account, ag
 
 Rebuilding the whole search index for those messages takes well under a second.
 
+Large mailboxes, measured through MCP on made-up plain-text mail in two accounts. Median of 15 calls each.
+
+| | 50,000 messages | 100,000 messages |
+|---|---:|---:|
+| Full index build | 3.0 s | 6.0 s |
+| Latest 25 inbox messages | 4.5 ms | 9.6 ms |
+| Search, two words | 5.9 ms | 11.7 ms |
+| Search for a word in 78 % of all mail | 49.5 ms | 101 ms |
+| Read one message | 0.1 ms | 0.1 ms |
+| Statistics, 30 days | 7.1 ms | 7.0 ms |
+| Memory | 31 MB | 80 MB |
+
+To repeat it: `scripts/fake-mailbox.py <new folder> 50000`, then `scripts/bench.py target/release/mailidx <folder>`.
+
 ## How it works
 
 mailidx opens Mail's SQLite "Envelope Index" read-only, reads message bodies from the `.emlx` files and keeps its own full-text index in `~/Library/Caches/mailidx/index.sqlite`. Writes run AppleScript through `osascript`, with every value passed as an argument. The details, including how inline images and codes are recognized and what Mail's scripting cannot do, are in [docs/architecture.md](docs/architecture.md).
@@ -142,12 +167,13 @@ mailidx opens Mail's SQLite "Envelope Index" read-only, reads message bodies fro
 
 ```
 mailidx                    run the MCP server on stdio
+mailidx setup              check permissions and add mailidx to your apps
 mailidx status [--json]    version, update, mail and index state, settings
 mailidx update [--check]   install the latest release, or only look
 mailidx config             show settings; also get, set, unset, path
 mailidx index              update the search index and print stats
 mailidx index --rebuild    rebuild it from scratch
-mailidx search <query>     search from the terminal (JSON lines)
+mailidx search <query>     search from the terminal (--json or a pipe gives JSON lines)
 mailidx doctor             check permissions and paths
 ```
 

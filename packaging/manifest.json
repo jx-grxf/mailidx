@@ -1,0 +1,32 @@
+{
+  "manifest_version": "0.3",
+  "name": "mailidx",
+  "display_name": "Apple Mail (mailidx)",
+  "version": "@VERSION@",
+  "description": "Search, read and write your Apple Mail. Reads Mail's own index on this Mac, so answers take milliseconds.",
+  "author": { "name": "Johannes Grof", "url": "https://github.com/jx-grxf" },
+  "repository": { "type": "git", "url": "https://github.com/jx-grxf/mailidx" },
+  "homepage": "https://github.com/jx-grxf/mailidx",
+  "documentation": "https://github.com/jx-grxf/mailidx/blob/main/docs/tools.md",
+  "support": "https://github.com/jx-grxf/mailidx/issues",
+  "license": "MIT",
+  "keywords": ["apple mail", "email", "macos", "search"],
+  "server": {
+    "type": "binary",
+    "entry_point": "server/mailidx",
+    "mcp_config": {
+      "command": "${__dirname}/server/mailidx",
+      "args": [],
+      "env": { "MAILIDX_READ_ONLY": "${user_config.read_only}" }
+    }
+  },
+  "compatibility": { "platforms": ["darwin"] },
+  "user_config": {
+    "read_only": {
+      "type": "boolean",
+      "title": "Read only",
+      "description": "Only offer tools that leave your mail unchanged.",
+      "default": false
+    }
+  }
+}
