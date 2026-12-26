@@ -66,6 +66,8 @@ The script puts a universal binary (Apple silicon and Intel) into `~/.local/bin`
 
 It checks the permissions and opens the right page in System Settings where one is missing, builds the search index and offers to add mailidx to Claude Code, Codex, Claude Desktop and Cursor. It asks before each change.
 
+With Homebrew instead: `brew install jx-grxf/tap/mailidx`, then `mailidx setup`.
+
 By hand, for Claude Code:
 
 ```sh
@@ -106,7 +108,7 @@ Settings live in `~/.config/mailidx/config.toml`. Change them with `mailidx conf
 
 ## Updates
 
-`mailidx update` downloads the latest release, checks it against the published SHA-256 checksum, makes sure it starts and replaces the binary in place. `mailidx update --check` only looks.
+Installed with Homebrew, mailidx is updated by `brew upgrade mailidx`. Otherwise `mailidx update` downloads the latest release, checks it against the published SHA-256 checksum, makes sure it starts and replaces the binary in place. `mailidx update --check` only looks.
 
 When a newer release exists, the first tool result of a session carries a short note, so the agent can tell you. The `update` tool installs it from inside the MCP client if you agree. In both cases the client has to reconnect mailidx afterwards.
 
