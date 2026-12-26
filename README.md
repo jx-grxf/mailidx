@@ -24,6 +24,7 @@ An Apple Mail MCP server for macOS. It lets Claude, Codex or any other MCP clien
 - Full-text search over subject, sender, recipients, body and attachment names with a local SQLite FTS5 index. Prefix matching, `"exact phrases"`, `-exclusions`, and umlauts match with or without accents (`Muller` finds `Müller`).
 - If no message contains every word, the search retries with any word and says so in the result.
 - The index stays current on its own: FSEvents reports every change to Mail's index, and new mail is searchable about a second later.
+- Several accounts side by side, Gmail included: its labels work like mailboxes, so inbox, sent mail and your own labels can be listed, searched and counted.
 - Whole threads across mailboxes, raw source for header checks, attachments saved to disk, export to `.eml`, Markdown or JSON.
 - Apple Intelligence categories (primary, transactions, updates, promotions) and the "important" mark, as Mail assigned them on this Mac.
 - `triage` lists mail from real people you have not answered, and mail you sent that got no reply.
@@ -147,7 +148,7 @@ mailidx update [--check]   install the latest release, or only look
 mailidx config             show settings; also get, set, unset, path
 mailidx index              update the search index and print stats
 mailidx index --rebuild    rebuild it from scratch
-mailidx search <query>     search from the terminal (JSON lines)
+mailidx search <query>     search from the terminal (--json or a pipe gives JSON lines)
 mailidx doctor             check permissions and paths
 ```
 

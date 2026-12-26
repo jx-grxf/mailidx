@@ -11,7 +11,6 @@ mod time;
 mod tools;
 mod update;
 
-use std::time::Instant;
 
 use anyhow::Result;
 use rmcp::ServiceExt;
@@ -22,7 +21,7 @@ Usage:
   mailidx                 run the MCP server on stdio (what MCP clients call)
   mailidx index           update the full-text index and print stats
   mailidx index --rebuild rebuild the index from scratch
-  mailidx search <query>  search from the terminal (JSON lines)
+  mailidx search <query>  search from the terminal (--json or a pipe gives JSON lines)
   mailidx status [--json] version, update, Mail and index state, settings
   mailidx update [--check] install the latest release (--check only looks)
   mailidx config          show settings; also: get <key>, set <key> <value>, unset <key>, path
@@ -36,7 +35,7 @@ async fn main() -> Result<()> {
     match args.first().map(String::as_str) {
         None | Some("serve") => serve().await,
         Some("index") => index(args.iter().any(|a| a == "--rebuild")),
-        Some("search") => search(&args[1..].join(" ")),
+        Some("search") => cli::search(&args[1..]),
         Some("doctor") => doctor().await,
         Some("status") => cli::status(args.iter().any(|a| a == "--json")),
         Some("update") => cli::update(args.iter().any(|a| a == "--check")),
@@ -71,23 +70,6 @@ fn index(rebuild: bool) -> Result<()> {
     let mut store = store::Store::open()?;
     let stats = if rebuild { idx.rebuild(&mut store)? } else { idx.sync(&mut store)? };
     println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "sync": stats, "index": idx.status()? }))?);
-    Ok(())
-}
-
-fn search(q: &str) -> Result<()> {
-    let t0 = Instant::now();
-    let mut idx = fts::Index::open()?;
-    let mut store = store::Store::open()?;
-    idx.sync(&mut store)?;
-    let hits = idx.search(q, false, false, 50)?;
-    let ids: Vec<i64> = hits.iter().map(|h| h.id).collect();
-    let rows = store.list(&store::Filter { ids: Some(ids.clone()), ..Default::default() })?;
-    for id in ids {
-        if let Some(r) = rows.iter().find(|r| r.id == id) {
-            println!("{}", serde_json::to_string(r)?);
-        }
-    }
-    eprintln!("{} hits in {:.1} ms", hits.len(), t0.elapsed().as_secs_f64() * 1000.0);
     Ok(())
 }
 

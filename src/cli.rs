@@ -96,68 +96,136 @@ pub fn status(as_json: bool) -> Result<()> {
     }
 
     let p = Paint::new();
-    let row = |label: &str, value: String| println!("  {:<13}{value}", p.dim(label));
-    println!("{}", p.bold(&format!("mailidx {}", update::CURRENT)));
-    row(
-        "Update",
-        match &upd {
-            Ok(u) if u.available => p.warn(&format!("{} available, run `mailidx update`", u.latest)),
-            Ok(u) => format!("{} {}", p.ok("up to date"), p.dim(&format!("(checked {})", ago(u.checked_at)))),
-            Err(e) if e == "off" => p.dim("check is off (update_check = false)"),
-            Err(e) => p.bad(&format!("check failed: {e}")),
-        },
-    );
-    row("Binary", home_short(&bin));
+    let update = match &upd {
+        Ok(u) if u.available => p.warn(&format!("↑ {} available, run `mailidx update`", u.latest)),
+        Ok(u) => p.dim(&format!("✓ up to date, checked {}", ago(u.checked_at))),
+        Err(e) if e == "off" => p.dim("update check off"),
+        Err(e) => p.bad(&format!("✗ update check failed: {e}")),
+    };
+    println!("\n  {}  {update}\n", p.bold(&format!("mailidx {}", update::CURRENT)));
+
+    let row = |label: &str, value: String| println!("  {}{value}", p.dim(&format!("{label:<10}")));
     match &st {
         Ok(s) => {
+            accounts_table(&p, &s.accounts());
             let hidden = s.hidden_mailbox_count();
-            let total: i64 = s.accounts().iter().map(|a| a.messages).sum();
+            let hidden = if hidden > 0 { format!(", {hidden} hidden") } else { String::new() };
             row(
                 "Mail",
                 format!(
-                    "{} messages in {} mailboxes{}  {}",
-                    total,
+                    "{} mailboxes{hidden}  {}",
                     s.mailboxes().len(),
-                    if hidden > 0 { format!(", {hidden} hidden") } else { String::new() },
                     p.dim(&home_short(&s.mail_root.display().to_string()))
                 ),
             );
-            for a in s.accounts().iter().filter(|a| a.messages > 0) {
-                row("", format!("{}  {} messages, {} unread", a.name, a.messages, a.unread));
-            }
         }
-        Err(e) => row("Mail", p.bad(&format!("{e:#}"))),
+        Err(e) => row("Mail", p.bad(&format!("✗ {e:#}"))),
     }
     match &idx {
-        Ok(i) => row(
-            "Search index",
-            format!(
-                "{} documents, {}{}  {}",
-                i.documents,
-                mb(i.size_bytes),
-                if i.without_body > 0 { format!(", {} without body", i.without_body) } else { String::new() },
-                p.dim(&home_short(&i.path))
-            ),
-        ),
-        Err(e) => row("Search index", p.bad(&format!("{e:#}"))),
+        Ok(i) => {
+            row(
+                "Index",
+                format!(
+                    "{} messages, {}  {}",
+                    thousands(i.documents),
+                    mb(i.size_bytes),
+                    p.dim(&home_short(&i.path))
+                ),
+            );
+            if i.without_body > 0 {
+                row("", p.warn(&format!("! {} without body, not downloaded by Mail yet", thousands(i.without_body))));
+            }
+        }
+        Err(e) => row("Index", p.bad(&format!("✗ {e:#}"))),
     }
-    let cfg_path = home_short(&config::path()?.display().to_string());
+    row("Binary", p.dim(&home_short(&bin)));
     match &cfg {
-        Ok(_) => row("Settings", p.dim(&cfg_path)),
-        Err(e) => row("Settings", p.bad(&format!("{e:#}"))),
+        Ok(c) => {
+            row("Settings", p.dim(&home_short(&config::path()?.display().to_string())));
+            let defaults = Config::default();
+            for (k, _) in KEYS {
+                let v = c.get(k)?;
+                if v != defaults.get(k)? {
+                    row("", format!("{k} = {v}"));
+                }
+            }
+        }
+        Err(e) => row("Settings", p.bad(&format!("✗ {e:#}"))),
     }
-    let list = |v: &[String]| if v.is_empty() { p.dim("none") } else { v.join(", ") };
-    row("", format!("update_check     {}", cfg_ok.update_check));
-    row(
-        "",
+    println!();
+    Ok(())
+}
+
+fn accounts_table(p: &Paint, accounts: &[store::Account]) {
+    let used: Vec<_> = accounts.iter().filter(|a| a.messages > 0).collect();
+    if used.is_empty() {
+        println!("  {}\n", p.dim("No mail on this Mac yet."));
+        return;
+    }
+    let w = used.iter().map(|a| a.name.chars().count()).max().unwrap_or(0).max(12);
+    println!("  {}", p.dim(&format!("{:<w$}  {:>8}  {:>8}  {:>10}", "Account", "Inbox", "Unread", "All mail")));
+    let line = |name: &str, inbox: i64, unread: i64, all: i64| {
+        let n = format!("{:>8}", thousands(unread));
         format!(
-            "send_locked      {}",
-            if cfg_ok.send_locked { p.warn("true (drafts only)") } else { "false".into() }
-        ),
-    );
-    row("", format!("hidden_accounts  {}", list(&cfg_ok.hidden_accounts)));
-    row("", format!("hidden_mailboxes {}", list(&cfg_ok.hidden_mailboxes)));
-    row("", format!("index_path       {}", cfg_ok.index_path.clone().unwrap_or_else(|| p.dim("default"))));
+            "  {name:<w$}  {:>8}  {}  {:>10}",
+            thousands(inbox),
+            if unread > 0 { p.bold(&n) } else { p.dim(&n) },
+            thousands(all)
+        )
+    };
+    for a in &used {
+        println!("{}", line(&a.name, a.inbox, a.inbox_unread, a.messages));
+    }
+    if used.len() > 1 {
+        let sum = |f: fn(&store::Account) -> i64| used.iter().map(|a| f(a)).sum::<i64>();
+        println!("  {}", p.dim(&"─".repeat(w + 32)));
+        println!("{}", line("Total", sum(|a| a.inbox), sum(|a| a.inbox_unread), sum(|a| a.messages)));
+    }
+    println!();
+}
+
+fn thousands(n: i64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Readable in a terminal, JSON lines in a pipe or with `--json`.
+pub fn search(args: &[String]) -> Result<()> {
+    let as_json = args.iter().any(|a| a == "--json") || !std::io::stdout().is_terminal();
+    let q = args.iter().filter(|a| *a != "--json").cloned().collect::<Vec<_>>().join(" ");
+    let t0 = std::time::Instant::now();
+    let mut idx = fts::Index::open()?;
+    let mut store = store::Store::open()?;
+    idx.sync(&mut store)?;
+    let hits = idx.search(&q, false, false, 50)?;
+    let ids: Vec<i64> = hits.iter().map(|h| h.id).collect();
+    let rows = store.list(&store::Filter { ids: Some(ids.clone()), ..Default::default() })?;
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let found: Vec<_> = ids.iter().filter_map(|id| rows.iter().find(|r| r.id == *id)).collect();
+    let p = Paint::new();
+    if !as_json {
+        println!();
+    }
+    for r in &found {
+        if as_json {
+            println!("{}", serde_json::to_string(r)?);
+            continue;
+        }
+        let subject = if r.subject.trim().is_empty() { "(no subject)" } else { r.subject.trim() };
+        let unread = if r.read { " " } else { "●" };
+        println!("  {unread} {}", p.bold(&store::truncate_chars(subject, 90)));
+        let day = r.date.get(..10).unwrap_or(&r.date);
+        println!("    {}", p.dim(&format!("{day}  {}  {} / {}  #{}", r.from, r.account, r.mailbox, r.id)));
+    }
+    let n = found.len();
+    eprintln!("{}{n} {} in {ms:.1} ms", if as_json || n == 0 { "" } else { "\n  " }, if n == 1 { "hit" } else { "hits" });
     Ok(())
 }
 
@@ -218,4 +286,12 @@ pub fn config(args: &[String]) -> Result<()> {
         Some(other) => bail!("unknown config command '{other}' (show, get, set, unset, path)"),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn groups_thousands() {
+        assert_eq!([0, 999, 1000, 1_234_567].map(super::thousands), ["0", "999", "1,000", "1,234,567"]);
+    }
 }
