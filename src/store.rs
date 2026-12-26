@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -54,7 +54,7 @@ impl Role {
             "deleted messages" | "trash" | "deleted items" | "papierkorb"
             | "gelöschte elemente" | "gelöschte objekte" | "bin" => Role::Trash,
             "junk" | "spam" | "junk-e-mail" | "junk e-mail" | "junk email" => Role::Junk,
-            "archive" | "archiv" | "all mail" => Role::Archive,
+            "archive" | "archiv" | "all mail" | "alle nachrichten" => Role::Archive,
             "outbox" | "postausgang" => Role::Outbox,
             _ => Role::Other,
         }
@@ -87,6 +87,8 @@ pub struct Account {
     pub mailboxes: usize,
     pub messages: i64,
     pub unread: i64,
+    pub inbox: i64,
+    pub inbox_unread: i64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -96,7 +98,10 @@ pub struct MessageRow {
     pub from: String,
     pub subject: String,
     pub account: String,
+    /// For Gmail the most telling label, since every message is stored in All Mail.
     pub mailbox: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
     pub read: bool,
     pub flagged: bool,
     pub answered: bool,
@@ -118,10 +123,19 @@ pub struct MessageRow {
     pub snippet: Option<String>,
     #[serde(skip)]
     pub ts: i64,
+    /// The mailbox that holds the file and that AppleScript finds the message in.
     #[serde(skip)]
     pub mailbox_id: i64,
     #[serde(skip)]
+    pub label_ids: Vec<i64>,
+    #[serde(skip)]
     pub sender_address: String,
+}
+
+impl MessageRow {
+    pub fn is_in(&self, mailboxes: &HashSet<i64>) -> bool {
+        mailboxes.contains(&self.mailbox_id) || self.label_ids.iter().any(|l| mailboxes.contains(l))
+    }
 }
 
 fn is_zero(v: &i64) -> bool {
@@ -182,6 +196,8 @@ pub struct Store {
     account_names: HashMap<String, String>,
     config: Config,
     hidden: Vec<i64>,
+    has_labels: bool,
+    label_mailboxes: HashSet<i64>,
 }
 
 pub fn find_mail_root() -> Result<PathBuf> {
@@ -240,7 +256,12 @@ fn nfc(s: &str) -> String {
 
 impl Store {
     pub fn open() -> Result<Store> {
-        let mail_root = find_mail_root()?;
+        let mut store = Store::open_at(find_mail_root()?, Config::load_or_default())?;
+        store.has_index = attach_index(&store.conn);
+        Ok(store)
+    }
+
+    fn open_at(mail_root: PathBuf, config: Config) -> Result<Store> {
         let db = mail_root.join("MailData/Envelope Index");
         let conn = Connection::open_with_flags(
             &db,
@@ -249,16 +270,19 @@ impl Store {
         .with_context(|| format!("cannot open {}", db.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(3))?;
         check_schema(&conn)?;
-        let has_index = attach_index(&conn);
+        let has_labels = conn.prepare("SELECT message_id, mailbox_id FROM labels LIMIT 0").is_ok()
+            && conn.prepare("SELECT source FROM mailboxes LIMIT 0").is_ok();
         let mut store = Store {
-            has_index,
+            has_index: false,
             conn,
             mail_root,
             mailboxes: Vec::new(),
             mailbox_dirs: HashMap::new(),
             account_names: load_account_names(),
-            config: Config::load_or_default(),
+            config,
             hidden: Vec::new(),
+            has_labels,
+            label_mailboxes: HashSet::new(),
         };
         store.refresh_mailboxes()?;
         Ok(store)
@@ -273,6 +297,22 @@ impl Store {
         {
             let mut st = self.conn.prepare_cached(
                 "SELECT mailbox, COUNT(*), SUM(read = 0) FROM messages WHERE deleted = 0 GROUP BY mailbox",
+            )?;
+            let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?)))?;
+            for row in rows {
+                let (mb, total, unread) = row?;
+                counts.insert(mb, (total, unread));
+            }
+        }
+        let mut labels = HashSet::new();
+        if self.has_labels {
+            let mut st = self.conn.prepare_cached("SELECT ROWID FROM mailboxes WHERE source IS NOT NULL")?;
+            for id in st.query_map([], |r| r.get::<_, i64>(0))? {
+                labels.insert(id?);
+            }
+            let mut st = self.conn.prepare_cached(
+                "SELECT l.mailbox_id, COUNT(*), SUM(m.read = 0) FROM labels l JOIN messages m ON m.ROWID = l.message_id
+                 WHERE m.deleted = 0 GROUP BY l.mailbox_id",
             )?;
             let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?, r.get(2)?)))?;
             for row in rows {
@@ -313,7 +353,26 @@ impl Store {
             out.into_iter().partition(|m| self.config.hides_mailbox(&m.account, &m.path));
         self.hidden = hidden.iter().map(|m| m.id).collect();
         self.mailboxes = visible;
+        self.label_mailboxes = labels;
         Ok(())
+    }
+
+    /// SQL that is true when message `m` is in one of `ids`. Gmail keeps every message
+    /// in All Mail and lists its inbox, sent mail and folders only in `labels`.
+    fn in_mailboxes(&self, ids: &[i64]) -> String {
+        let (labels, stored): (Vec<i64>, Vec<i64>) = ids.iter().partition(|i| self.label_mailboxes.contains(i));
+        let list = |v: &[i64]| v.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+        let by_label =
+            || format!("m.ROWID IN (SELECT message_id FROM labels WHERE mailbox_id IN ({}))", list(&labels));
+        match (stored.is_empty(), labels.is_empty()) {
+            (_, true) => format!("m.mailbox IN ({})", list(&stored)),
+            (true, false) => by_label(),
+            (false, false) => format!("(m.mailbox IN ({}) OR {})", list(&stored), by_label()),
+        }
+    }
+
+    fn and_not_in(&self, ids: &[i64]) -> String {
+        if ids.is_empty() { String::new() } else { format!(" AND NOT {}", self.in_mailboxes(ids)) }
     }
 
     pub fn hidden_mailbox_count(&self) -> usize {
@@ -337,8 +396,18 @@ impl Store {
                 mailboxes: 0,
                 messages: 0,
                 unread: 0,
+                inbox: 0,
+                inbox_unread: 0,
             });
             a.mailboxes += 1;
+            if mb.role == Role::Inbox {
+                a.inbox += mb.total;
+                a.inbox_unread += mb.unread;
+            }
+            // Labelled mail is already counted where it is stored.
+            if self.label_mailboxes.contains(&mb.id) {
+                continue;
+            }
             a.messages += mb.total;
             if !matches!(mb.role, Role::Trash | Role::Junk | Role::Sent | Role::Drafts) {
                 a.unread += mb.unread;
@@ -422,11 +491,16 @@ impl Store {
 
     pub fn list(&self, f: &Filter) -> Result<Vec<MessageRow>> {
         let att = self.attachment_count_sql();
+        let labels = if self.has_labels {
+            "(SELECT group_concat(l.mailbox_id) FROM labels l WHERE l.message_id = m.ROWID)"
+        } else {
+            "NULL"
+        };
         let mut sql = format!(
             "SELECT m.ROWID, COALESCE(m.subject_prefix,'') || COALESCE(s.subject,''), a.address, a.comment,
                     m.date_received, m.mailbox, m.read, m.flagged, m.flags, m.conversation_id,
                     {att}, su.summary,
-                    g.model_category, COALESCE(g.model_high_impact, 0), gs.summary
+                    g.model_category, COALESCE(g.model_high_impact, 0), gs.summary, {labels}
              FROM messages m
              LEFT JOIN message_global_data g ON g.ROWID = m.global_message_id
              LEFT JOIN generated_summaries gs ON gs.ROWID = g.generated_summary
@@ -436,15 +510,12 @@ impl Store {
              WHERE m.deleted = 0",
         );
         let mut args: Vec<Value> = Vec::new();
-        let in_list = |sql: &mut String, col: &str, ids: &[i64], neg: bool| {
-            let list = ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
-            sql.push_str(&format!(" AND {col} {}IN ({list})", if neg { "NOT " } else { "" }));
-        };
         if let Some(ids) = &f.ids {
             if ids.is_empty() {
                 return Ok(Vec::new());
             }
-            in_list(&mut sql, "m.ROWID", ids, false);
+            let list = ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+            sql.push_str(&format!(" AND m.ROWID IN ({list})"));
         }
         if let Some(id) = f.after_global_id {
             sql.push_str(" AND m.global_message_id > ?");
@@ -454,13 +525,13 @@ impl Store {
             if mbs.is_empty() {
                 return Ok(Vec::new());
             }
-            in_list(&mut sql, "m.mailbox", mbs, false);
+            sql.push_str(&format!(" AND {}", self.in_mailboxes(mbs)));
         }
         if !f.exclude_mailbox_ids.is_empty() {
-            in_list(&mut sql, "m.mailbox", &f.exclude_mailbox_ids, true);
+            sql.push_str(&format!(" AND NOT {}", self.in_mailboxes(&f.exclude_mailbox_ids)));
         }
         if !self.hidden.is_empty() {
-            in_list(&mut sql, "m.mailbox", &self.hidden, true);
+            sql.push_str(&format!(" AND NOT {}", self.in_mailboxes(&self.hidden)));
         }
         if let Some(from) = &f.from {
             sql.push_str(" AND (a.address LIKE ? OR a.comment LIKE ?)");
@@ -547,13 +618,25 @@ impl Store {
                 r.get::<_, Option<i64>>(12)?,
                 r.get::<_, i64>(13)?,
                 r.get::<_, Option<Vec<u8>>>(14)?,
+                r.get::<_, Option<String>>(15)?,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, subject, addr, comment, ts, mb, read, flagged, flags, conv, natt, summary, cat, hi, ai) =
+            let (id, subject, addr, comment, ts, mb, read, flagged, flags, conv, natt, summary, cat, hi, ai, labels) =
                 row?;
             let mbx = self.mailbox(mb);
+            let mut labels: Vec<&Mailbox> = labels
+                .iter()
+                .flat_map(|l| l.split(','))
+                .filter_map(|l| self.mailbox(l.parse().ok()?))
+                .collect();
+            labels.sort_by_key(|m| match m.role {
+                Role::Inbox => 0,
+                Role::Other if m.path.starts_with('[') => 3,
+                Role::Other => 2,
+                _ => 1,
+            });
             let addr = addr.unwrap_or_default();
             let ts = ts.unwrap_or(0);
             out.push(MessageRow {
@@ -562,7 +645,9 @@ impl Store {
                 from: format_addr(&addr, comment.as_deref().unwrap_or("")),
                 subject,
                 account: mbx.map(|m| m.account.clone()).unwrap_or_default(),
-                mailbox: mbx.map(|m| m.path.clone()).unwrap_or_default(),
+                mailbox: labels.first().copied().or(mbx).map(|m| m.path.clone()).unwrap_or_default(),
+                labels: labels.iter().map(|m| m.path.clone()).collect(),
+                label_ids: labels.iter().map(|m| m.id).collect(),
                 read: read != 0,
                 flagged: flagged != 0,
                 answered: flags & FLAG_ANSWERED != 0,
@@ -601,9 +686,12 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT ROWID FROM messages WHERE global_message_id = ? AND mailbox = ? AND deleted = 0
-                 ORDER BY ROWID DESC LIMIT 1",
-                [global_id, mailbox_id],
+                &format!(
+                    "SELECT m.ROWID FROM messages m WHERE m.global_message_id = ? AND m.deleted = 0 AND {}
+                     ORDER BY m.ROWID DESC LIMIT 1",
+                    self.in_mailboxes(&[mailbox_id])
+                ),
+                [global_id],
                 |r| r.get(0),
             )
             .optional()?)
@@ -686,14 +774,14 @@ impl Store {
     pub fn live_ids(&self) -> Result<Vec<(i64, i64)>> {
         let mut st = self
             .conn
-            .prepare_cached("SELECT ROWID, mailbox FROM messages WHERE deleted = 0")?;
+            .prepare(&format!(
+                "SELECT m.ROWID, m.mailbox FROM messages m WHERE m.deleted = 0{}",
+                self.and_not_in(&self.hidden)
+            ))?;
         let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
         let mut out = Vec::new();
         for row in rows {
-            let (id, mb) = row?;
-            if !self.hidden.contains(&mb) {
-                out.push((id, mb));
-            }
+            out.push(row?);
         }
         Ok(out)
     }
@@ -703,8 +791,7 @@ impl Store {
         if !self.has_index {
             bail!("needs the search index; run `mailidx index` once");
         }
-        let hidden: Vec<String> = self.hidden.iter().chain(exclude).map(|i| i.to_string()).collect();
-        let not_in = if hidden.is_empty() { String::new() } else { format!(" AND m.mailbox NOT IN ({})", hidden.join(",")) };
+        let not_in = self.and_not_in(&[self.hidden.as_slice(), exclude].concat());
         let sql = format!(
             "SELECT m.ROWID, COALESCE(a.address,''), COALESCE(a.comment,''), m.date_received, m.read, m.mailbox,
                     g.model_category, x.unsub_url, x.unsub_mailto, x.unsub_one_click
@@ -738,8 +825,7 @@ impl Store {
 
     /// (address, display name, messages, latest date) for senders of mail outside `exclude`.
     pub fn sender_counts(&self, exclude: &[i64]) -> Result<Vec<(String, String, i64, i64)>> {
-        let skip: Vec<String> = self.hidden.iter().chain(exclude).map(|i| i.to_string()).collect();
-        let not_in = if skip.is_empty() { String::new() } else { format!(" AND m.mailbox NOT IN ({})", skip.join(",")) };
+        let not_in = self.and_not_in(&[self.hidden.as_slice(), exclude].concat());
         self.address_counts(&format!(
             "SELECT LOWER(a.address), MAX(COALESCE(a.comment,'')), COUNT(*), MAX(m.date_received)
              FROM messages m JOIN addresses a ON a.ROWID = m.sender
@@ -749,15 +835,16 @@ impl Store {
 
     /// Same for recipients (to/cc) of mail in `include`, i.e. the sent mailboxes.
     pub fn recipient_counts(&self, include: &[i64]) -> Result<Vec<(String, String, i64, i64)>> {
-        let ids: Vec<String> = include.iter().filter(|i| !self.hidden.contains(i)).map(|i| i.to_string()).collect();
+        let ids: Vec<i64> = include.iter().filter(|i| !self.hidden.contains(i)).copied().collect();
         if ids.is_empty() {
             return Ok(Vec::new());
         }
         self.address_counts(&format!(
             "SELECT LOWER(ra.address), MAX(COALESCE(ra.comment,'')), COUNT(DISTINCT m.ROWID), MAX(m.date_received)
              FROM recipients r JOIN messages m ON m.ROWID = r.message JOIN addresses ra ON ra.ROWID = r.address
-             WHERE m.deleted = 0 AND m.mailbox IN ({}) GROUP BY LOWER(ra.address)",
-            ids.join(",")
+             WHERE m.deleted = 0 AND {}{} GROUP BY LOWER(ra.address)",
+            self.in_mailboxes(&ids),
+            self.and_not_in(&self.hidden)
         ))
     }
 
@@ -913,5 +1000,86 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
     match s.char_indices().nth(max) {
         Some((i, _)) => format!("{}…", &s[..i]),
         None => s.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const INBOX: i64 = 1;
+    const ALL_MAIL: i64 = 2;
+    const GMAIL_INBOX: i64 = 3;
+    const GMAIL_SENT: i64 = 4;
+
+    /// iCloud inbox with message 10; Gmail with 20 (inbox), 21 (sent) and 22 (archived).
+    fn store(name: &str, config: Config) -> Store {
+        let root = std::env::temp_dir().join(format!("mailidx-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("MailData")).unwrap();
+        let db = Connection::open(root.join("MailData/Envelope Index")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE messages (sender, subject_prefix, subject, summary, date_sent, date_received, mailbox,
+                 flags DEFAULT 0, read DEFAULT 0, flagged DEFAULT 0, deleted DEFAULT 0, size, conversation_id DEFAULT 0,
+                 list_id_hash, automated_conversation, global_message_id);
+             CREATE TABLE mailboxes (url, total_count, unread_count, source);
+             CREATE TABLE labels (message_id INTEGER, mailbox_id INTEGER, PRIMARY KEY (message_id, mailbox_id)) WITHOUT ROWID;
+             CREATE TABLE addresses (address, comment);
+             CREATE TABLE subjects (subject);
+             CREATE TABLE summaries (summary);
+             CREATE TABLE recipients (message, address, type, position);
+             CREATE TABLE attachments (message, attachment_id, name);
+             CREATE TABLE message_global_data (model_category, model_high_impact, generated_summary);
+             CREATE TABLE generated_summaries (summary);
+             INSERT INTO mailboxes (ROWID, url, source) VALUES
+                 (1, 'imap://A/INBOX', NULL), (2, 'imap://G/%5BGmail%5D/All%20Mail', NULL),
+                 (3, 'imap://G/INBOX', 2), (4, 'imap://G/%5BGmail%5D/Sent%20Mail', 2);
+             INSERT INTO addresses (ROWID, address, comment) VALUES (1, 'me@x.at', ''), (2, 'anna@x.at', 'Anna');
+             INSERT INTO messages (ROWID, sender, date_received, mailbox, global_message_id) VALUES
+                 (10, 2, 1, 1, 10), (20, 2, 2, 2, 20), (21, 1, 3, 2, 21), (22, 2, 4, 2, 22);
+             INSERT INTO recipients VALUES (21, 2, 0, 0);
+             INSERT INTO labels VALUES (20, 3), (21, 4);",
+        )
+        .unwrap();
+        Store::open_at(root, config).unwrap()
+    }
+
+    fn ids(s: &Store, f: Filter) -> Vec<i64> {
+        s.list(&f).unwrap().iter().map(|r| r.id).collect()
+    }
+
+    #[test]
+    fn gmail_labels_act_as_mailboxes() {
+        let s = store("labels", Config::default());
+        let inbox = s.role_ids(&[Role::Inbox]);
+        assert_eq!(ids(&s, Filter { mailbox_ids: Some(inbox), ..Default::default() }), [20, 10]);
+        assert_eq!(ids(&s, Filter { mailbox_ids: Some(vec![GMAIL_INBOX]), ..Default::default() }), [20]);
+        assert_eq!(ids(&s, Filter { mailbox_ids: Some(vec![INBOX]), ..Default::default() }), [10]);
+        assert_eq!(ids(&s, Filter { exclude_mailbox_ids: vec![GMAIL_SENT], ..Default::default() }), [22, 20, 10]);
+
+        let row = s.get(20).unwrap();
+        assert_eq!((row.mailbox.as_str(), row.mailbox_id), ("INBOX", ALL_MAIL));
+        assert_eq!(s.get(22).unwrap().mailbox, "[Gmail]/All Mail");
+        assert_eq!(s.id_in_mailbox(20, GMAIL_INBOX).unwrap(), Some(20));
+        assert_eq!(s.id_in_mailbox(22, GMAIL_INBOX).unwrap(), None);
+    }
+
+    #[test]
+    fn labelled_mail_is_counted_once_per_account() {
+        let s = store("counts", Config::default());
+        assert_eq!(s.mailbox(GMAIL_INBOX).unwrap().total, 1);
+        assert_eq!(s.accounts().iter().map(|a| a.messages).sum::<i64>(), 4);
+        assert_eq!(s.accounts().iter().map(|a| a.inbox).collect::<Vec<_>>(), [1, 1]);
+        assert_eq!(s.recipient_counts(&[GMAIL_SENT]).unwrap()[0].0, "anna@x.at");
+        assert!(s.sender_counts(&[GMAIL_SENT]).unwrap().iter().all(|c| c.0 != "me@x.at"));
+    }
+
+    #[test]
+    fn hidden_label_hides_its_mail() {
+        let mut config = Config::default();
+        config.set("hidden_mailboxes", "G/[Gmail]/Sent Mail").unwrap();
+        let s = store("hidden", config);
+        assert_eq!(ids(&s, Filter::default()), [22, 20, 10]);
+        assert!(s.live_ids().unwrap().iter().all(|(id, _)| *id != 21));
     }
 }

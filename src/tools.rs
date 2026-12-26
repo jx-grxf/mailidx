@@ -1264,7 +1264,7 @@ impl Server {
                     if !r.read {
                         e.1 += 1;
                     }
-                    if sent_ids.contains(&r.mailbox_id) {
+                    if r.is_in(&sent_ids) {
                         sent += 1;
                         continue;
                     }
@@ -1332,7 +1332,11 @@ impl Server {
                 let accounts: Vec<_> = s
                     .accounts()
                     .into_iter()
-                    .map(|a| json!({ "account": a.name, "unread": a.unread, "messages": a.messages }))
+                    .filter(|a| a.messages > 0)
+                    .map(|a| json!({
+                        "account": a.name, "inbox": a.inbox, "inbox_unread": a.inbox_unread,
+                        "unread": a.unread, "messages": a.messages,
+                    }))
                     .collect();
                 Ok(json!({
                     "accounts": accounts,
