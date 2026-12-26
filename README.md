@@ -64,7 +64,7 @@ The script puts a universal binary (Apple silicon and Intel) into `~/.local/bin`
 ~/.local/bin/mailidx setup
 ```
 
-It checks the permissions and opens the right page in System Settings where one is missing, builds the search index and offers to add mailidx to Claude Code, Codex, Claude Desktop and Cursor. It asks before each change.
+It checks the permissions and opens the right page in System Settings where one is missing, builds the search index and offers to add mailidx to the agents it finds: Claude Code, Claude Desktop, ChatGPT and Codex, Cursor, VS Code and Copilot, Antigravity, Gemini CLI, opencode, Windsurf, Kiro and Factory Droid. It asks first and keeps a copy of every settings file it edits (`.before-mailidx`).
 
 With Homebrew instead: `brew install jx-grxf/tap/mailidx`, then `mailidx setup`.
 
@@ -78,7 +78,8 @@ Any other MCP client: run `~/.local/bin/mailidx` as a stdio server with no argum
 
 ### Permissions
 
-- **Full Disk Access** for the app that starts the server (your terminal, Claude desktop, your editor): System Settings → Privacy & Security → Full Disk Access. Needed to read `~/Library/Mail`.
+- **Full Disk Access** for the app that starts the server (your terminal, your editor): System Settings → Privacy & Security → Full Disk Access. Needed to read `~/Library/Mail`.
+- **Claude Desktop** starts servers without passing on its own access. There, turn these on for `mailidx` itself: `mailidx setup` opens the right page and shows you the file to drag into the list.
 - **Automation → Mail**, asked for on the first write.
 - **Accessibility** for the same app, used to paste text into Mail's compose window.
 

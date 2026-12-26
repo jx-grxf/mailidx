@@ -32,6 +32,42 @@ impl Paint {
     }
 }
 
+/// Shows that something is going on until it is dropped. Silent when the output is not a terminal.
+pub struct Spinner(Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>);
+
+impl Spinner {
+    pub fn new(label: &str) -> Spinner {
+        if !std::io::stdout().is_terminal() {
+            return Spinner(None);
+        }
+        let label = format!("{}…", Paint::new().dim(label));
+        let (stop, stopped) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            use std::io::Write;
+            let mut out = std::io::stdout();
+            for frame in "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏".chars().cycle() {
+                let _ = write!(out, "\r\x1b[2K  {frame} {label}");
+                let _ = out.flush();
+                if stopped.recv_timeout(std::time::Duration::from_millis(80)) != Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                    break;
+                }
+            }
+            let _ = write!(out, "\r\x1b[2K");
+            let _ = out.flush();
+        });
+        Spinner(Some((stop, thread)))
+    }
+}
+
+impl Drop for Spinner {
+    fn drop(&mut self) {
+        if let Some((stop, thread)) = self.0.take() {
+            let _ = stop.send(());
+            let _ = thread.join();
+        }
+    }
+}
+
 fn ago(ts: i64) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

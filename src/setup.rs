@@ -1,12 +1,12 @@
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
-use anyhow::{Context, Result, anyhow};
-use serde_json::{Value, json};
+use anyhow::{Context, Result};
 
-use crate::cli::{Paint, accounts_table, home_short, thousands};
-use crate::{fts, script, store};
+use crate::cli::{Paint, Spinner, accounts_table, home_short, thousands};
+use crate::clients::{self, Client, DESKTOP};
+use crate::{fts, script, standalone, store};
 
 const FULL_DISK_ACCESS: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles";
 const AUTOMATION: &str = "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation";
@@ -16,7 +16,7 @@ enum State {
     Ok(String),
     /// Nothing is wrong, but it could not be looked at now.
     Unknown(String),
-    Bad { why: String, fix: &'static str, pane: Option<&'static str> },
+    Bad { why: String, fix: String, pane: Option<&'static str> },
 }
 
 struct Check {
@@ -24,68 +24,88 @@ struct Check {
     state: State,
 }
 
-async fn checks() -> Vec<Check> {
+/// Prints each result as it comes. `standalone` is mailidx started without its parent's
+/// permissions, so the access is its own.
+async fn checks(p: &Paint, standalone: bool) -> Vec<Check> {
+    let (this, who) =
+        if standalone { ("mailidx", "mailidx") } else { ("this terminal", "this terminal and for the app that will start mailidx") };
+    let mut out = Vec::new();
+    let mut done = |spinner: Spinner, name, state| {
+        drop(spinner);
+        let c = Check { name, state };
+        print_check(p, &c);
+        out.push(c);
+    };
+
+    let sp = Spinner::new("Reading Mail's files");
     let mail = match store::Store::open().and_then(|s| Ok((s.fingerprint()?.1, s.mailboxes().len()))) {
         Ok((n, boxes)) => State::Ok(format!("{} messages in {boxes} mailboxes", thousands(n))),
         Err(e) => State::Bad {
             why: format!("{e:#}"),
-            fix: "Turn on Full Disk Access for this terminal and for the app that will start mailidx, then restart it.",
+            fix: format!("Turn on Full Disk Access for {who}, then restart it."),
             pane: Some(FULL_DISK_ACCESS),
         },
     };
+    done(sp, "Read mail", mail);
+
+    let sp = Spinner::new("Opening the search index");
     let index = match fts::Index::open().and_then(|i| i.status()) {
         Ok(s) if s.documents == 0 => State::Ok("empty, filled on first use".into()),
         Ok(s) => State::Ok(format!("{} messages searchable", thousands(s.documents))),
-        Err(e) => State::Bad { why: format!("{e:#}"), fix: "Run `mailidx index --rebuild`.", pane: None },
+        Err(e) => State::Bad { why: format!("{e:#}"), fix: "Run `mailidx index --rebuild`.".into(), pane: None },
     };
+    done(sp, "Search index", index);
+
+    let sp = Spinner::new("Asking Mail (macOS may want your permission)");
     let automation = if script::mail_running().await {
         match script::account_addresses().await {
             Ok(a) => State::Ok(format!("{} accounts answer", a.len())),
             Err(e) => State::Bad {
                 why: format!("{e:#}"),
-                fix: "Allow this terminal to control Mail under Automation. Needed to change and write mail.",
+                fix: format!("Allow {this} to control Mail under Automation. Needed to change and write mail."),
                 pane: Some(AUTOMATION),
             },
         }
     } else {
         State::Unknown("Mail is not running, so this was not checked".into())
     };
+    done(sp, "Change mail", automation);
+
+    let sp = Spinner::new("Checking Accessibility");
     let accessibility = match script::accessibility().await {
         Ok(true) => State::Ok("text can be pasted into Mail's compose window".into()),
         Ok(false) => State::Bad {
             why: "off for this app".into(),
-            fix: "Turn on Accessibility for this terminal and for the app that will start mailidx. Needed only to write mail.",
+            fix: format!("Turn on Accessibility for {who}. Needed only to write mail."),
             pane: Some(ACCESSIBILITY),
         },
         Err(e) => State::Unknown(format!("{e:#}")),
     };
-    vec![
-        Check { name: "Read mail", state: mail },
-        Check { name: "Search index", state: index },
-        Check { name: "Change mail", state: automation },
-        Check { name: "Write mail", state: accessibility },
-    ]
+    done(sp, "Write mail", accessibility);
+    out
 }
 
-fn print_checks(p: &Paint, checks: &[Check]) {
-    for c in checks {
-        let name = format!("{:<13}", c.name);
-        match &c.state {
-            State::Ok(s) => println!("  {} {name} {}", p.ok("✓"), p.dim(s)),
-            State::Unknown(s) => println!("  {} {name} {}", p.warn("?"), p.dim(s)),
-            State::Bad { why, fix, .. } => {
-                println!("  {} {name} {why}", p.bad("✗"));
-                println!("    {:<13} {fix}", "");
-            }
+fn print_check(p: &Paint, c: &Check) {
+    let name = format!("{:<14}", c.name);
+    match &c.state {
+        State::Ok(s) => println!("  {} {name} {}", p.ok("✓"), p.dim(s)),
+        State::Unknown(s) => println!("  {} {name} {}", p.warn("?"), p.dim(s)),
+        State::Bad { why, fix, .. } => {
+            println!("  {} {name} {why}", p.bad("✗"));
+            println!("    {:<14} {fix}", "");
         }
     }
 }
 
-pub async fn doctor() -> Result<()> {
+pub async fn doctor(standalone: bool) -> Result<()> {
     let p = Paint::new();
     println!();
-    let checks = checks().await;
-    print_checks(&p, &checks);
+    let mut checks = checks(&p, standalone).await;
+    if !standalone && desktop_registered() {
+        let c = Check { name: DESKTOP, state: desktop_reads(&std::env::current_exe()?) };
+        print_check(&p, &c);
+        checks.push(c);
+    }
     println!();
     if checks.iter().any(|c| matches!(c.state, State::Bad { .. })) {
         std::process::exit(1);
@@ -93,98 +113,44 @@ pub async fn doctor() -> Result<()> {
     Ok(())
 }
 
-enum Client {
-    /// Registers through the client's own command: program, arguments to look, arguments to add.
-    Cli { name: &'static str, program: &'static str, get: Vec<String>, add: Vec<String> },
-    Json { name: &'static str, path: PathBuf },
+fn desktop_registered() -> bool {
+    std::env::var("HOME").is_ok_and(|h| clients::installed(Path::new(&h)).iter().any(|c| c.name == DESKTOP && c.registered()))
 }
 
-impl Client {
-    fn name(&self) -> &'static str {
-        match self {
-            Client::Cli { name, .. } | Client::Json { name, .. } => name,
+fn desktop_reads(exe: &Path) -> State {
+    let _spinner = Spinner::new("Starting mailidx the way Claude Desktop does");
+    match standalone::run(exe, &["can-read"]) {
+        Ok(true) => State::Ok("mailidx can read mail there".into()),
+        Ok(false) => State::Bad {
+            why: "mailidx cannot read mail there".into(),
+            fix: "Claude Desktop does not pass its own access on. Turn on Full Disk Access for mailidx itself; `mailidx setup` helps.".into(),
+            pane: Some(FULL_DISK_ACCESS),
+        },
+        Err(e) => State::Unknown(format!("{e:#}")),
+    }
+}
+
+/// The binary is not an app, so System Settings never lists it by itself: it has to be dropped in.
+fn desktop_access(p: &Paint, exe: &Path) -> Result<()> {
+    println!("\n  {}\n", p.bold("4  Claude Desktop"));
+    if matches!(desktop_reads(exe), State::Bad { .. }) {
+        println!("  Claude Desktop does not pass its own access on, so mailidx needs Full Disk Access itself.");
+        println!("  Drag the file mailidx from Finder into the list and switch it on:");
+        println!("  {}\n", exe.display());
+        println!("  macOS warns that mailidx could then read everything on this Mac. It has no smaller permission for mail;");
+        println!("  mailidx opens only Mail's files, its own index and settings, and files you attach or save.\n");
+        if ask("Open System Settings and Finder?")? {
+            Command::new("/usr/bin/open").arg(FULL_DISK_ACCESS).status()?;
+            Command::new("/usr/bin/open").arg("-R").arg(exe).status()?;
+            ask("Press Return when it is switched on.")?;
         }
     }
-
-    fn registered(&self) -> bool {
-        match self {
-            Client::Cli { program, get, .. } => run(program, get).is_ok(),
-            Client::Json { path, .. } => {
-                read_json(path).is_ok_and(|v| v.pointer("/mcpServers/mail").is_some() || v.pointer("/mcpServers/mailidx").is_some())
-            }
-        }
+    let state = desktop_reads(exe);
+    let reads = matches!(state, State::Ok(_));
+    print_check(p, &Check { name: "Read mail", state });
+    if reads && ask("Check writing mail too? macOS may ask whether mailidx may control Mail.")? {
+        standalone::run(exe, &["doctor", "--standalone"])?;
     }
-
-    fn register(&self, bin: &str) -> Result<()> {
-        match self {
-            Client::Cli { program, add, .. } => run(program, add),
-            Client::Json { path, .. } => add_to_json(path, bin),
-        }
-    }
-}
-
-fn run(program: &str, args: &[String]) -> Result<()> {
-    let out = Command::new(program).args(args).stdin(Stdio::null()).output().with_context(|| format!("cannot run {program}"))?;
-    if !out.status.success() {
-        return Err(anyhow!("{}", String::from_utf8_lossy(&out.stderr).trim()));
-    }
-    Ok(())
-}
-
-fn on_path(program: &str) -> bool {
-    std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
-}
-
-fn clients(home: &Path, bin: &str) -> Vec<Client> {
-    let words = |s: &str| s.split(' ').map(String::from).chain([bin.to_string()]).collect::<Vec<_>>();
-    let get = || ["mcp", "get", "mail"].map(String::from).to_vec();
-    let mut out = Vec::new();
-    if on_path("claude") {
-        out.push(Client::Cli { name: "Claude Code", program: "claude", get: get(), add: words("mcp add --scope user mail --") });
-    }
-    if on_path("codex") {
-        out.push(Client::Cli { name: "Codex", program: "codex", get: get(), add: words("mcp add mail --") });
-    }
-    for (name, dir, file) in [
-        ("Claude Desktop", "Library/Application Support/Claude", "claude_desktop_config.json"),
-        ("Cursor", ".cursor", "mcp.json"),
-    ] {
-        if home.join(dir).is_dir() {
-            out.push(Client::Json { name, path: home.join(dir).join(file) });
-        }
-    }
-    out
-}
-
-fn read_json(path: &Path) -> Result<Value> {
-    match std::fs::read_to_string(path) {
-        Ok(s) if s.trim().is_empty() => Ok(json!({})),
-        Ok(s) => serde_json::from_str(&s).with_context(|| format!("{} is not plain JSON; add mailidx by hand", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
-        Err(e) => Err(e.into()),
-    }
-}
-
-/// The file belongs to another app and may hold other servers' keys: keep everything, leave a copy.
-fn add_to_json(path: &Path, bin: &str) -> Result<()> {
-    let mut v = read_json(path)?;
-    let servers = v
-        .as_object_mut()
-        .ok_or_else(|| anyhow!("{} has an unexpected layout", path.display()))?
-        .entry("mcpServers")
-        .or_insert_with(|| json!({}));
-    servers
-        .as_object_mut()
-        .ok_or_else(|| anyhow!("mcpServers in {} is not an object", path.display()))?
-        .insert("mail".into(), json!({ "command": bin, "args": [] }));
-    let new = path.with_extension("json.mailidx-new");
-    if path.exists() {
-        std::fs::copy(path, path.with_extension("json.before-mailidx"))?;
-        // Copied first, so the new file keeps the old one's permissions.
-        std::fs::copy(path, &new)?;
-    }
-    std::fs::write(&new, serde_json::to_string_pretty(&v)? + "\n")?;
-    std::fs::rename(&new, path)?;
     Ok(())
 }
 
@@ -200,12 +166,36 @@ fn ask(question: &str) -> Result<bool> {
     Ok(matches!(line.trim().to_lowercase().as_str(), "" | "y" | "yes" | "j" | "ja"))
 }
 
+#[derive(PartialEq)]
+enum Choice {
+    All,
+    Each,
+    None,
+}
+
+fn choose(n: usize) -> Result<Choice> {
+    if n == 1 {
+        return Ok(Choice::Each);
+    }
+    print!("  Add mailidx to all {n}? [Y]es / [n]o / [c]hoose ");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line)? == 0 {
+        println!();
+        return Ok(Choice::None);
+    }
+    Ok(match line.trim().to_lowercase().as_str() {
+        "" | "y" | "yes" | "j" | "ja" => Choice::All,
+        "c" | "choose" => Choice::Each,
+        _ => Choice::None,
+    })
+}
+
 pub async fn setup() -> Result<()> {
     let p = Paint::new();
     let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     println!("\n  {}\n", p.bold("1  Permissions"));
-    let mut state = checks().await;
-    print_checks(&p, &state);
+    let mut state = checks(&p, false).await;
     if interactive {
         for c in &state {
             if let State::Bad { pane: Some(pane), .. } = &c.state
@@ -216,9 +206,8 @@ pub async fn setup() -> Result<()> {
             }
         }
         if state.iter().any(|c| matches!(c.state, State::Bad { .. })) {
-            state = checks().await;
             println!();
-            print_checks(&p, &state);
+            state = checks(&p, false).await;
         }
     }
     if matches!(state[0].state, State::Bad { .. }) {
@@ -228,7 +217,9 @@ pub async fn setup() -> Result<()> {
 
     println!("\n  {}\n", p.bold("2  Mail"));
     let mut s = store::Store::open()?;
+    let sp = Spinner::new("Indexing new mail (the first time takes a moment)");
     let stats = fts::Index::open()?.sync(&mut s)?;
+    drop(sp);
     accounts_table(&p, &s.accounts());
     println!("  {} {}", p.ok("✓"), p.dim(&format!("search index is up to date ({} ms)", stats.ms)));
 
@@ -236,27 +227,46 @@ pub async fn setup() -> Result<()> {
     let exe = std::env::current_exe()?;
     let bin = stable_path(&exe).display().to_string();
     let home = PathBuf::from(std::env::var("HOME").context("HOME not set")?);
-    let found = clients(&home, &bin);
+    let found = clients::installed(&home);
     if found.is_empty() {
         println!("  No MCP client found. Add this command as a stdio server: {}", home_short(&bin));
     }
-    let mut added = false;
-    for c in &found {
-        if c.registered() {
-            println!("  {} {:<15} {}", p.ok("✓"), c.name(), p.dim("already has a mail server"));
-        } else if !interactive {
-            println!("  - {:<15} {}", c.name(), p.dim("not set up; run `mailidx setup` in a terminal"));
-        } else if ask(&format!("Add mailidx to {}?", c.name()))? {
-            match c.register(&bin) {
+    let (have, missing): (Vec<&Client>, Vec<&Client>) = found.iter().partition(|c| c.registered());
+    for c in &have {
+        println!("  {} {:<20} {}", p.ok("✓"), c.name, p.dim("already has a mail server"));
+    }
+    for c in &missing {
+        println!("  {} {:<20} {}", p.dim("○"), c.name, p.dim("installed, without mailidx"));
+    }
+    let mut added = Vec::new();
+    if !missing.is_empty() && !interactive {
+        println!("\n  Run `mailidx setup` in a terminal to add it.");
+    } else if !missing.is_empty() {
+        println!();
+        let choice = choose(missing.len())?;
+        for c in missing {
+            if choice == Choice::None || (choice == Choice::Each && !ask(&format!("Add mailidx to {}?", c.name))?) {
+                continue;
+            }
+            let sp = Spinner::new(&format!("Adding mailidx to {}", c.name));
+            let result = c.register(&bin);
+            drop(sp);
+            match result {
                 Ok(()) => {
-                    added = true;
-                    println!("  {} {}", p.ok("✓"), c.name());
+                    println!("  {} {:<20} {}", p.ok("✓"), c.name, p.dim("added"));
+                    added.push(c);
                 }
-                Err(e) => println!("  {} {}: {e:#}", p.bad("✗"), c.name()),
+                Err(e) => println!("  {} {:<20} {e:#}", p.bad("✗"), c.name),
             }
         }
     }
-    if added {
+    if interactive && found.iter().any(|c| c.name == DESKTOP && c.registered()) {
+        desktop_access(&p, &exe)?;
+    }
+    if added.iter().any(|c| c.app && c.name != DESKTOP) {
+        println!("\n  An app with its own window needs Full Disk Access as well. If it is missing, mailidx says so there.");
+    }
+    if !added.is_empty() {
         println!("\n  Restart those apps, then ask: \"What is new in my inbox?\"");
     }
     println!();
@@ -275,26 +285,6 @@ fn stable_path(exe: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn adds_itself_and_keeps_the_rest() {
-        let dir = std::env::temp_dir().join(format!("mailidx-setup-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let f = dir.join("mcp.json");
-        let before = r#"{"theme":"dark","mcpServers":{"zeta":{"command":"z","env":{"KEY":"1"}},"alpha":{"command":"a"}}}"#;
-        std::fs::write(&f, before).unwrap();
-        add_to_json(&f, "/x/mailidx").unwrap();
-        let after = std::fs::read_to_string(&f).unwrap();
-        let v: Value = serde_json::from_str(&after).unwrap();
-        assert_eq!(v["mcpServers"]["mail"]["command"], "/x/mailidx");
-        assert_eq!(v["mcpServers"]["zeta"]["env"]["KEY"], "1");
-        assert!(after.find("theme") < after.find("zeta") && after.find("zeta") < after.find("alpha"));
-        assert_eq!(std::fs::read_to_string(dir.join("mcp.json.before-mailidx")).unwrap(), before);
-
-        std::fs::write(&f, "{ // comment\n}").unwrap();
-        assert!(add_to_json(&f, "/x/mailidx").is_err());
-        assert_eq!(std::fs::read_to_string(&f).unwrap(), "{ // comment\n}");
-    }
 
     #[test]
     fn homebrew_path_survives_upgrades() {

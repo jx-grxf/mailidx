@@ -2525,19 +2525,27 @@ fn router(read_only: bool) -> ToolRouter<Server> {
     router
 }
 
+fn info(read_only: bool) -> ServerConfig {
+    let mut info = Implementation::new("mailidx", env!("CARGO_PKG_VERSION"));
+    info.title = Some("mailidx — fast Apple Mail MCP server".into());
+    info.website_url = Some("https://github.com/jx-grxf/mailidx".into());
+    ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        .with_server_info(info)
+        .with_instructions(if read_only { format!("{INSTRUCTIONS}{READ_ONLY_NOTE}") } else { INSTRUCTIONS.to_string() })
+}
+
+pub fn server_info() -> ServerConfig {
+    info(Config::load_or_default().is_read_only())
+}
+
+pub fn available() -> Vec<rmcp::model::Tool> {
+    router(Config::load_or_default().is_read_only()).list_all()
+}
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
-        let mut info = Implementation::new("mailidx", env!("CARGO_PKG_VERSION"));
-        info.title = Some("mailidx — fast Apple Mail MCP server".into());
-        info.website_url = Some("https://github.com/jx-grxf/mailidx".into());
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(info)
-            .with_instructions(if self.inner.config.is_read_only() {
-                format!("{INSTRUCTIONS}{READ_ONLY_NOTE}")
-            } else {
-                INSTRUCTIONS.to_string()
-            })
+        info(self.inner.config.is_read_only())
     }
 
     async fn call_tool(
