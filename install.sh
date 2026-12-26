@@ -33,7 +33,7 @@ echo "Installed $("$bin_dir/mailidx" --version) to $bin_dir/mailidx"
 echo
 
 cat <<MSG
-Next, check permissions and add it to Claude, Codex or Cursor:
+Next, check permissions and add it to your coding agents:
   $bin_dir/mailidx setup
 
 Other MCP clients: run $bin_dir/mailidx as a stdio server with no arguments.

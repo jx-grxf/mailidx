@@ -218,7 +218,7 @@ pub fn find_mail_root() -> Result<PathBuf> {
     let mut best: Option<(u32, PathBuf)> = None;
     let entries = std::fs::read_dir(&base).with_context(|| {
         format!(
-            "cannot read {} — grant Full Disk Access to the app that launches mailidx",
+            "cannot read {}. macOS blocks it until Full Disk Access is on for the app that starts mailidx, or for mailidx itself under Claude Desktop. Run `mailidx setup` in a terminal; it shows what is missing",
             base.display()
         )
     })?;
