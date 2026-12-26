@@ -1,0 +1,16 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.jx-grxf/mailidx",
+  "title": "Apple Mail (mailidx)",
+  "description": "Fast Apple Mail server for macOS: search, read, write and clean up mail, all on your Mac.",
+  "repository": { "url": "https://github.com/jx-grxf/mailidx", "source": "github" },
+  "version": "@VERSION@",
+  "packages": [
+    {
+      "registryType": "mcpb",
+      "identifier": "https://github.com/jx-grxf/mailidx/releases/download/v@VERSION@/mailidx.mcpb",
+      "fileSha256": "@SHA256@",
+      "transport": { "type": "stdio" }
+    }
+  ]
+}

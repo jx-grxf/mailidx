@@ -5,13 +5,13 @@ mod extract;
 mod fts;
 mod ical;
 mod script;
+mod setup;
 mod signature;
 mod store;
 mod time;
 mod tools;
 mod undo;
 mod update;
-
 
 use anyhow::Result;
 use rmcp::ServiceExt;
@@ -20,6 +20,7 @@ const HELP: &str = "mailidx — fast Apple Mail MCP server
 
 Usage:
   mailidx                 run the MCP server on stdio (what MCP clients call)
+  mailidx setup           check permissions and add mailidx to Claude, Codex or Cursor
   mailidx index           update the full-text index and print stats
   mailidx index --rebuild rebuild the index from scratch
   mailidx search <query>  search from the terminal (--json or a pipe gives JSON lines)
@@ -37,7 +38,8 @@ async fn main() -> Result<()> {
         None | Some("serve") => serve().await,
         Some("index") => index(args.iter().any(|a| a == "--rebuild")),
         Some("search") => cli::search(&args[1..]),
-        Some("doctor") => doctor().await,
+        Some("doctor") => setup::doctor().await,
+        Some("setup") => setup::setup().await,
         Some("status") => cli::status(args.iter().any(|a| a == "--json")),
         Some("update") => cli::update(args.iter().any(|a| a == "--check")),
         Some("config") => cli::config(&args[1..]),
@@ -70,39 +72,5 @@ fn index(rebuild: bool) -> Result<()> {
     let mut idx = fts::Index::open()?;
     let mut store = store::Store::open()?;
     let stats = if rebuild { idx.rebuild(&mut store)? } else { idx.sync(&mut store)? };
-    println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "sync": stats, "index": idx.status()? }))?);
-    Ok(())
-}
-
-async fn doctor() -> Result<()> {
-    let mut ok = true;
-    match store::Store::open() {
-        Ok(s) => {
-            let (_, n) = s.fingerprint()?;
-            println!("✓ Mail index: {} ({n} messages, {} mailboxes)", s.mail_root.display(), s.mailboxes().len());
-        }
-        Err(e) => {
-            ok = false;
-            println!("✗ Mail index: {e:#}");
-            println!("  Give Full Disk Access to your terminal or MCP client: System Settings → Privacy & Security → Full Disk Access.");
-        }
-    }
-    match fts::Index::open().and_then(|i| i.status()) {
-        Ok(st) => println!("✓ Search index: {} ({} documents)", st.path, st.documents),
-        Err(e) => {
-            ok = false;
-            println!("✗ Search index: {e:#}");
-        }
-    }
-    match script::account_addresses().await {
-        Ok(a) => println!("✓ Mail automation: {} account(s)", a.len()),
-        Err(e) => {
-            ok = false;
-            println!("✗ Mail automation: {e:#}");
-        }
-    }
-    if !ok {
-        std::process::exit(1);
-    }
-    Ok(())
+    cli::index_report(&stats, &idx.status()?)
 }

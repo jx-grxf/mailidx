@@ -114,6 +114,9 @@ pub fn newer(candidate: &str, current: &str) -> bool {
 /// so a process that still uses the old file keeps working.
 pub fn install(version: &str) -> Result<PathBuf> {
     let target = std::env::current_exe()?.canonicalize()?;
+    if target.to_string_lossy().contains("/Cellar/") {
+        bail!("Homebrew installed this copy; the user can run `brew upgrade mailidx`");
+    }
     let dir = target.parent().ok_or_else(|| anyhow!("binary has no parent directory"))?;
     let tmp = std::env::temp_dir().join(format!("mailidx-update-{}", std::process::id()));
     std::fs::create_dir_all(&tmp)?;

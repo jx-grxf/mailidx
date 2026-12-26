@@ -6,28 +6,28 @@ use serde_json::json;
 use crate::config::{self, Config, KEYS};
 use crate::{fts, store, update};
 
-struct Paint(bool);
+pub struct Paint(bool);
 
 impl Paint {
-    fn new() -> Paint {
+    pub fn new() -> Paint {
         Paint(std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none())
     }
     fn wrap(&self, code: &str, s: &str) -> String {
         if self.0 { format!("\x1b[{code}m{s}\x1b[0m") } else { s.to_string() }
     }
-    fn ok(&self, s: &str) -> String {
+    pub fn ok(&self, s: &str) -> String {
         self.wrap("32", s)
     }
-    fn warn(&self, s: &str) -> String {
+    pub fn warn(&self, s: &str) -> String {
         self.wrap("33", s)
     }
-    fn bad(&self, s: &str) -> String {
+    pub fn bad(&self, s: &str) -> String {
         self.wrap("31", s)
     }
-    fn dim(&self, s: &str) -> String {
+    pub fn dim(&self, s: &str) -> String {
         self.wrap("2", s)
     }
-    fn bold(&self, s: &str) -> String {
+    pub fn bold(&self, s: &str) -> String {
         self.wrap("1", s)
     }
 }
@@ -49,7 +49,7 @@ fn mb(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / 1_048_576.0)
 }
 
-fn home_short(p: &str) -> String {
+pub fn home_short(p: &str) -> String {
     match std::env::var("HOME") {
         Ok(h) if p.starts_with(&h) => format!("~{}", &p[h.len()..]),
         _ => p.to_string(),
@@ -156,7 +156,7 @@ pub fn status(as_json: bool) -> Result<()> {
     Ok(())
 }
 
-fn accounts_table(p: &Paint, accounts: &[store::Account]) {
+pub fn accounts_table(p: &Paint, accounts: &[store::Account]) {
     let used: Vec<_> = accounts.iter().filter(|a| a.messages > 0).collect();
     if used.is_empty() {
         println!("  {}\n", p.dim("No mail on this Mac yet."));
@@ -184,7 +184,7 @@ fn accounts_table(p: &Paint, accounts: &[store::Account]) {
     println!();
 }
 
-fn thousands(n: i64) -> String {
+pub fn thousands(n: i64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
@@ -233,6 +233,23 @@ pub fn search(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Readable in a terminal, JSON in a pipe.
+pub fn index_report(stats: &fts::SyncStats, idx: &fts::IndexStatus) -> Result<()> {
+    if !std::io::stdout().is_terminal() {
+        println!("{}", serde_json::to_string_pretty(&json!({ "sync": stats, "index": idx }))?);
+        return Ok(());
+    }
+    let p = Paint::new();
+    println!(
+        "\n  {} {} messages searchable, {} {}\n",
+        p.ok("✓"),
+        thousands(idx.documents),
+        mb(idx.size_bytes),
+        p.dim(&format!("({} ms)", stats.ms))
+    );
+    Ok(())
+}
+
 pub fn update(check_only: bool) -> Result<()> {
     let p = Paint::new();
     let u = update::check(true)?;
@@ -244,6 +261,10 @@ pub fn update(check_only: bool) -> Result<()> {
     println!("  {}", p.dim(&u.release_url));
     if check_only {
         println!("Run `mailidx update` to install it.");
+        return Ok(());
+    }
+    if std::env::current_exe().and_then(|e| e.canonicalize()).is_ok_and(|e| e.to_string_lossy().contains("/Cellar/")) {
+        println!("Homebrew installed this copy. Run `brew upgrade mailidx`.");
         return Ok(());
     }
     let path = update::install(&u.latest)?;
@@ -258,11 +279,15 @@ pub fn config(args: &[String]) -> Result<()> {
     match args.first().map(String::as_str) {
         None | Some("show") | Some("list") => {
             let c = Config::load()?;
-            println!("{}", p.dim(&home_short(&config::path()?.display().to_string())));
+            println!("\n  {}\n", p.dim(&home_short(&config::path()?.display().to_string())));
+            let defaults = Config::default();
             for (k, help) in KEYS {
                 let v = c.get(k)?;
-                println!("  {:<17}{:<24} {}", k, if v.is_empty() { "-".to_string() } else { v }, p.dim(help));
+                let changed = v != defaults.get(k)?;
+                let shown = format!("{:<12}", if v.is_empty() { "none" } else { &v });
+                println!("  {k:<17} {}  {}", if changed { p.bold(&shown) } else { shown }, p.dim(help));
             }
+            println!();
         }
         Some("path") => println!("{}", config::path()?.display()),
         Some("get") => {

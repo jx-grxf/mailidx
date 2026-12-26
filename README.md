@@ -58,9 +58,15 @@ Your mail never leaves the Mac. mailidx itself only talks to GitHub to check for
 curl -fsSL https://raw.githubusercontent.com/jx-grxf/mailidx/main/install.sh | sh
 ```
 
-The script puts a universal binary (Apple silicon and Intel) into `~/.local/bin`, checks permissions with `mailidx doctor` and prints the command to register the server.
+The script puts a universal binary (Apple silicon and Intel) into `~/.local/bin`. Then run the assistant:
 
-Register it with Claude Code:
+```sh
+~/.local/bin/mailidx setup
+```
+
+It checks the permissions and opens the right page in System Settings where one is missing, builds the search index and offers to add mailidx to Claude Code, Codex, Claude Desktop and Cursor. It asks before each change.
+
+By hand, for Claude Code:
 
 ```sh
 claude mcp add --scope user mail -- ~/.local/bin/mailidx
@@ -159,6 +165,7 @@ mailidx opens Mail's SQLite "Envelope Index" read-only, reads message bodies fro
 
 ```
 mailidx                    run the MCP server on stdio
+mailidx setup              check permissions and add mailidx to your apps
 mailidx status [--json]    version, update, mail and index state, settings
 mailidx update [--check]   install the latest release, or only look
 mailidx config             show settings; also get, set, unset, path

@@ -610,6 +610,10 @@ pub async fn mail_running() -> bool {
         .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "true")
 }
 
+pub async fn accessibility() -> Result<bool> {
+    Ok(run(r#"tell application "System Events" to return UI elements enabled"#, &[]).await? == "true")
+}
+
 fn addresses_cache_path() -> Option<std::path::PathBuf> {
     let home = std::env::var_os("HOME")?;
     Some(std::path::PathBuf::from(home).join("Library/Caches/mailidx/accounts.json"))
