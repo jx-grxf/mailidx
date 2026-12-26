@@ -89,6 +89,7 @@ Settings live in `~/.config/mailidx/config.toml`. Change them with `mailidx conf
 | Key | Default | What it does |
 |---|---|---|
 | `send_locked` | `false` | Tools can only save drafts. `send: true`, `drafts send` and `unsubscribe` are refused. |
+| `read_only` | `false` | Only offers tools that leave your mail unchanged. `MAILIDX_READ_ONLY=1` in one client's settings does the same for that client alone. |
 | `hidden_accounts` | none | Account names no tool can see, comma-separated. |
 | `hidden_mailboxes` | none | Mailbox paths such as `Privat` or `iCloud/Business/Clients`, including their subfolders. Hidden mail is not indexed and cannot be opened by id. |
 | `update_check` | `true` | Ask GitHub at most once a day whether a newer release exists. |
