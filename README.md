@@ -136,6 +136,20 @@ Measured on an M5 Pro with macOS 27.2 and 694 messages in one iCloud account, ag
 
 Rebuilding the whole search index for those messages takes well under a second.
 
+Large mailboxes, measured through MCP on made-up plain-text mail in two accounts. Median of 15 calls each.
+
+| | 50,000 messages | 100,000 messages |
+|---|---:|---:|
+| Full index build | 3.0 s | 6.0 s |
+| Latest 25 inbox messages | 4.5 ms | 9.6 ms |
+| Search, two words | 5.9 ms | 11.7 ms |
+| Search for a word in 78 % of all mail | 49.5 ms | 101 ms |
+| Read one message | 0.1 ms | 0.1 ms |
+| Statistics, 30 days | 7.1 ms | 7.0 ms |
+| Memory | 31 MB | 80 MB |
+
+To repeat it: `scripts/fake-mailbox.py <new folder> 50000`, then `scripts/bench.py target/release/mailidx <folder>`.
+
 ## How it works
 
 mailidx opens Mail's SQLite "Envelope Index" read-only, reads message bodies from the `.emlx` files and keeps its own full-text index in `~/Library/Caches/mailidx/index.sqlite`. Writes run AppleScript through `osascript`, with every value passed as an argument. The details, including how inline images and codes are recognized and what Mail's scripting cannot do, are in [docs/architecture.md](docs/architecture.md).

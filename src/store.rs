@@ -132,6 +132,12 @@ pub struct MessageRow {
     pub sender_address: String,
 }
 
+const MAX_SQL_IDS: usize = 5_000;
+
+fn join_ids(ids: &[i64]) -> String {
+    ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",")
+}
+
 impl MessageRow {
     pub fn is_in(&self, mailboxes: &HashSet<i64>) -> bool {
         mailboxes.contains(&self.mailbox_id) || self.label_ids.iter().any(|l| mailboxes.contains(l))
@@ -368,13 +374,12 @@ impl Store {
     /// in All Mail and lists its inbox, sent mail and folders only in `labels`.
     fn in_mailboxes(&self, ids: &[i64]) -> String {
         let (labels, stored): (Vec<i64>, Vec<i64>) = ids.iter().partition(|i| self.label_mailboxes.contains(i));
-        let list = |v: &[i64]| v.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
         let by_label =
-            || format!("m.ROWID IN (SELECT message_id FROM labels WHERE mailbox_id IN ({}))", list(&labels));
+            || format!("m.ROWID IN (SELECT message_id FROM labels WHERE mailbox_id IN ({}))", join_ids(&labels));
         match (stored.is_empty(), labels.is_empty()) {
-            (_, true) => format!("m.mailbox IN ({})", list(&stored)),
+            (_, true) => format!("m.mailbox IN ({})", join_ids(&stored)),
             (true, false) => by_label(),
-            (false, false) => format!("(m.mailbox IN ({}) OR {})", list(&stored), by_label()),
+            (false, false) => format!("(m.mailbox IN ({}) OR {})", join_ids(&stored), by_label()),
         }
     }
 
@@ -496,33 +501,26 @@ impl Store {
         }
     }
 
-    pub fn list(&self, f: &Filter) -> Result<Vec<MessageRow>> {
+    /// Ids of the messages that pass `f`, in the requested order.
+    pub fn matching_ids(&self, f: &Filter) -> Result<Vec<i64>> {
         let att = self.attachment_count_sql();
-        let labels = if self.has_labels {
-            "(SELECT group_concat(l.mailbox_id) FROM labels l WHERE l.message_id = m.ROWID)"
-        } else {
-            "NULL"
-        };
-        let mut sql = format!(
-            "SELECT m.ROWID, COALESCE(m.subject_prefix,'') || COALESCE(s.subject,''), a.address, a.comment,
-                    m.date_received, m.mailbox, m.read, m.flagged, m.flags, m.conversation_id,
-                    {att}, su.summary,
-                    g.model_category, COALESCE(g.model_high_impact, 0), gs.summary, {labels}
-             FROM messages m
+        let mut sql = String::from(
+            "SELECT m.ROWID FROM messages m
              LEFT JOIN message_global_data g ON g.ROWID = m.global_message_id
-             LEFT JOIN generated_summaries gs ON gs.ROWID = g.generated_summary
              LEFT JOIN subjects s ON s.ROWID = m.subject
              LEFT JOIN addresses a ON a.ROWID = m.sender
-             LEFT JOIN summaries su ON su.ROWID = m.summary
              WHERE m.deleted = 0",
         );
         let mut args: Vec<Value> = Vec::new();
+        // SQLite refuses statements over 1 MB, which a common search word would reach.
+        let wanted: Option<HashSet<i64>> = f.ids.as_ref().filter(|v| v.len() > MAX_SQL_IDS).map(|v| v.iter().copied().collect());
         if let Some(ids) = &f.ids {
             if ids.is_empty() {
                 return Ok(Vec::new());
             }
-            let list = ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
-            sql.push_str(&format!(" AND m.ROWID IN ({list})"));
+            if wanted.is_none() {
+                sql.push_str(&format!(" AND m.ROWID IN ({})", join_ids(ids)));
+            }
         }
         if let Some(id) = f.after_global_id {
             sql.push_str(" AND m.global_message_id > ?");
@@ -609,11 +607,65 @@ impl Store {
         } else {
             " ORDER BY m.date_received DESC"
         });
-        if f.limit > 0 {
+        if f.limit > 0 && wanted.is_none() {
             sql.push_str(&format!(" LIMIT {} OFFSET {}", f.limit, f.offset));
         }
         let mut st = self.conn.prepare(&sql)?;
-        let rows = st.query_map(params_from_iter(args.iter()), |r| {
+        let ids = st.query_map(params_from_iter(args.iter()), |r| r.get::<_, i64>(0))?;
+        let Some(wanted) = wanted else { return Ok(ids.collect::<std::result::Result<_, _>>()?) };
+        let mut out = Vec::new();
+        for id in ids {
+            let id = id?;
+            if wanted.contains(&id) {
+                out.push(id);
+            }
+        }
+        if f.limit > 0 {
+            out = out.into_iter().skip(f.offset).take(f.limit).collect();
+        }
+        Ok(out)
+    }
+
+    /// Picks the ids first: the details cost several lookups per message, and sorting a
+    /// large inbox by date would otherwise fetch them for every message in it.
+    pub fn list(&self, f: &Filter) -> Result<Vec<MessageRow>> {
+        self.rows(&self.matching_ids(f)?)
+    }
+
+    /// Message rows in the order of `ids`.
+    pub fn rows(&self, ids: &[i64]) -> Result<Vec<MessageRow>> {
+        let mut found = HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(MAX_SQL_IDS) {
+            for row in self.load_rows(chunk)? {
+                found.insert(row.id, row);
+            }
+        }
+        Ok(ids.iter().filter_map(|id| found.remove(id)).collect())
+    }
+
+    fn load_rows(&self, ids: &[i64]) -> Result<Vec<MessageRow>> {
+        let att = self.attachment_count_sql();
+        let labels = if self.has_labels {
+            "(SELECT group_concat(l.mailbox_id) FROM labels l WHERE l.message_id = m.ROWID)"
+        } else {
+            "NULL"
+        };
+        let sql = format!(
+            "SELECT m.ROWID, COALESCE(m.subject_prefix,'') || COALESCE(s.subject,''), a.address, a.comment,
+                    m.date_received, m.mailbox, m.read, m.flagged, m.flags, m.conversation_id,
+                    {att}, su.summary,
+                    g.model_category, COALESCE(g.model_high_impact, 0), gs.summary, {labels}
+             FROM messages m
+             LEFT JOIN message_global_data g ON g.ROWID = m.global_message_id
+             LEFT JOIN generated_summaries gs ON gs.ROWID = g.generated_summary
+             LEFT JOIN subjects s ON s.ROWID = m.subject
+             LEFT JOIN addresses a ON a.ROWID = m.sender
+             LEFT JOIN summaries su ON su.ROWID = m.summary
+             WHERE m.deleted = 0 AND m.ROWID IN ({})",
+            join_ids(ids)
+        );
+        let mut st = self.conn.prepare(&sql)?;
+        let rows = st.query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
                 r.get::<_, String>(1)?,
@@ -1094,6 +1146,14 @@ mod tests {
         assert_eq!(s.accounts().iter().map(|a| a.inbox).collect::<Vec<_>>(), [1, 1]);
         assert_eq!(s.recipient_counts(&[GMAIL_SENT]).unwrap()[0].0, "anna@x.at");
         assert!(s.sender_counts(&[GMAIL_SENT]).unwrap().iter().all(|c| c.0 != "me@x.at"));
+    }
+
+    #[test]
+    fn long_id_lists_filter_like_short_ones() {
+        let s = store("ids", Config::default());
+        let many: Vec<i64> = (20..20 + 2 * MAX_SQL_IDS as i64).collect();
+        assert_eq!(ids(&s, Filter { ids: Some(many.clone()), ..Default::default() }), [22, 21, 20]);
+        assert_eq!(ids(&s, Filter { ids: Some(many), limit: 1, offset: 1, ..Default::default() }), [21]);
     }
 
     #[test]

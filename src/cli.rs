@@ -204,11 +204,10 @@ pub fn search(args: &[String]) -> Result<()> {
     let mut idx = fts::Index::open()?;
     let mut store = store::Store::open()?;
     idx.sync(&mut store)?;
-    let hits = idx.search(&q, false, false, 50)?;
-    let ids: Vec<i64> = hits.iter().map(|h| h.id).collect();
-    let rows = store.list(&store::Filter { ids: Some(ids.clone()), ..Default::default() })?;
+    let hits = idx.search(&q, false, false)?;
+    let total = hits.len();
+    let found = store.rows(&hits[..total.min(50)])?;
     let ms = t0.elapsed().as_secs_f64() * 1000.0;
-    let found: Vec<_> = ids.iter().filter_map(|id| rows.iter().find(|r| r.id == *id)).collect();
     let p = Paint::new();
     if !as_json {
         println!();
@@ -224,8 +223,13 @@ pub fn search(args: &[String]) -> Result<()> {
         let day = r.date.get(..10).unwrap_or(&r.date);
         println!("    {}", p.dim(&format!("{day}  {}  {} / {}  #{}", r.from, r.account, r.mailbox, r.id)));
     }
-    let n = found.len();
-    eprintln!("{}{n} {} in {ms:.1} ms", if as_json || n == 0 { "" } else { "\n  " }, if n == 1 { "hit" } else { "hits" });
+    let shown = if total > found.len() { format!(", showing the best {}", found.len()) } else { String::new() };
+    eprintln!(
+        "{}{} {}{shown} in {ms:.1} ms",
+        if as_json || total == 0 { "" } else { "\n  " },
+        thousands(total as i64),
+        if total == 1 { "hit" } else { "hits" }
+    );
     Ok(())
 }
 

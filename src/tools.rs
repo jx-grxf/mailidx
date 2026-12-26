@@ -667,7 +667,7 @@ fn bulk_select(s: &mut Store, index: &Mutex<Index>, b: &BulkFilter) -> Result<Ve
     if let Some(q) = b.query.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
         let mut idx = index.lock().map_err(|_| anyhow!("index lock poisoned"))?;
         idx.sync(s)?;
-        f.ids = Some(idx.search(q, false, false, 20_000)?.into_iter().map(|h| h.id).collect());
+        f.ids = Some(idx.search(q, false, false)?);
     }
     let unfiltered = b.query.is_none() && b.from.is_none() && b.to.is_none() && b.subject.is_none()
         && b.mailbox.is_none() && b.since.is_none() && b.until.is_none() && b.category.is_none();
@@ -922,25 +922,22 @@ impl Server {
                 let mut idx = index.lock().map_err(|_| anyhow!("index lock poisoned"))?;
                 idx.sync(s)?;
                 let mut matched = if a.match_any { "any" } else { "all" };
-                let mut hits = idx.search(q, a.raw_query, a.match_any, 20_000)?;
+                let mut hits = idx.search(q, a.raw_query, a.match_any)?;
                 if hits.is_empty() && !a.match_any && !a.raw_query && q.split_whitespace().count() > 1 {
-                    hits = idx.search(q, false, true, 20_000)?;
+                    hits = idx.search(q, false, true)?;
                     matched = "any";
                 }
-                drop(idx);
-                let rank: HashMap<i64, usize> =
-                    hits.iter().enumerate().map(|(i, h)| (h.id, i)).collect();
-                let snippets: HashMap<i64, String> =
-                    hits.into_iter().map(|h| (h.id, h.snippet)).collect();
-                f.ids = Some(rank.keys().copied().collect());
-                let mut rows = s.list(&f)?;
-                let by_date = a.sort.as_deref() == Some("date");
-                if !by_date {
-                    rows.sort_by_key(|r| rank.get(&r.id).copied().unwrap_or(usize::MAX));
+                f.ids = Some(hits.clone());
+                let mut ids = s.matching_ids(&f)?;
+                if a.sort.as_deref() != Some("date") {
+                    let passed: HashSet<i64> = ids.into_iter().collect();
+                    ids = hits.into_iter().filter(|id| passed.contains(id)).collect();
                 }
-                let total = rows.len();
-                let mut page: Vec<MessageRow> =
-                    rows.into_iter().skip(a.offset).take(limit).collect();
+                let total = ids.len();
+                let shown: Vec<i64> = ids.into_iter().skip(a.offset).take(limit).collect();
+                let snippets = idx.snippets(q, a.raw_query, matched == "any", &shown)?;
+                drop(idx);
+                let mut page = s.rows(&shown)?;
                 for r in &mut page {
                     r.snippet = snippets.get(&r.id).filter(|x| !x.is_empty()).cloned();
                     if r.snippet.is_some() {
@@ -990,7 +987,7 @@ impl Server {
                     let mut idx = index.lock().map_err(|_| anyhow!("index lock poisoned"))?;
                     idx.sync(s)?;
                     if let Some(q) = args.query.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
-                        f.ids = Some(idx.search(q, false, false, 20_000)?.into_iter().map(|h| h.id).collect());
+                        f.ids = Some(idx.search(q, false, false)?);
                     }
                     drop(idx);
                     f.limit = limit;
@@ -1255,7 +1252,7 @@ impl Server {
                 } else if let Some(q) = a.query.as_deref() {
                     let mut idx = index.lock().map_err(|_| anyhow!("index lock poisoned"))?;
                     idx.sync(s)?;
-                    f.ids = Some(idx.search(q, false, false, a.limit)?.into_iter().map(|h| h.id).collect());
+                    f.ids = Some(idx.search(q, false, false)?);
                 } else if f.mailbox_ids.is_none() && f.since.is_none() {
                     bail!("give ids, query, mailbox or since");
                 }
