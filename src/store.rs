@@ -158,6 +158,9 @@ pub struct Filter {
     pub after_global_id: Option<i64>,
     pub mailbox_ids: Option<Vec<i64>>,
     pub exclude_mailbox_ids: Vec<i64>,
+    /// Keep mail in these mailboxes although it is excluded: Gmail labels a mail you
+    /// send to yourself as both inbox and sent.
+    pub keep_mailbox_ids: Vec<i64>,
     pub from: Option<String>,
     pub to: Option<String>,
     pub subject: Option<String>,
@@ -357,6 +360,10 @@ impl Store {
         Ok(())
     }
 
+    pub fn is_label(&self, mailbox_id: i64) -> bool {
+        self.label_mailboxes.contains(&mailbox_id)
+    }
+
     /// SQL that is true when message `m` is in one of `ids`. Gmail keeps every message
     /// in All Mail and lists its inbox, sent mail and folders only in `labels`.
     fn in_mailboxes(&self, ids: &[i64]) -> String {
@@ -528,7 +535,12 @@ impl Store {
             sql.push_str(&format!(" AND {}", self.in_mailboxes(mbs)));
         }
         if !f.exclude_mailbox_ids.is_empty() {
-            sql.push_str(&format!(" AND NOT {}", self.in_mailboxes(&f.exclude_mailbox_ids)));
+            let excluded = self.in_mailboxes(&f.exclude_mailbox_ids);
+            if f.keep_mailbox_ids.is_empty() {
+                sql.push_str(&format!(" AND NOT {excluded}"));
+            } else {
+                sql.push_str(&format!(" AND (NOT {excluded} OR {})", self.in_mailboxes(&f.keep_mailbox_ids)));
+            }
         }
         if !self.hidden.is_empty() {
             sql.push_str(&format!(" AND NOT {}", self.in_mailboxes(&self.hidden)));
@@ -1062,6 +1074,16 @@ mod tests {
         assert_eq!(s.get(22).unwrap().mailbox, "[Gmail]/All Mail");
         assert_eq!(s.id_in_mailbox(20, GMAIL_INBOX).unwrap(), Some(20));
         assert_eq!(s.id_in_mailbox(22, GMAIL_INBOX).unwrap(), None);
+    }
+
+    #[test]
+    fn mail_to_yourself_counts_as_received() {
+        let s = store("self", Config::default());
+        let db = Connection::open(s.mail_root.join("MailData/Envelope Index")).unwrap();
+        db.execute("INSERT INTO labels VALUES (21, 3)", []).unwrap();
+        let f = Filter { exclude_mailbox_ids: vec![GMAIL_SENT], ..Default::default() };
+        assert_eq!(ids(&s, f.clone()), [22, 20, 10]);
+        assert_eq!(ids(&s, Filter { keep_mailbox_ids: vec![GMAIL_INBOX], ..f }), [22, 21, 20, 10]);
     }
 
     #[test]

@@ -291,7 +291,30 @@ on findWebArea(el, depth)
     return missing value
 end findWebArea
 
+on frontPid()
+    return (current application's NSWorkspace's sharedWorkspace()'s frontmostApplication()'s processIdentifier()) as integer
+end frontPid
+
+on bringBack(pid)
+    try
+        tell application "System Events" to set frontmost of (first process whose unix id is pid) to true
+    end try
+end bringBack
+
+-- Mail keeps Paste disabled while another app is in front, so it comes forward for
+-- the paste only and the app the user was in returns right after.
 on pasteIntoMail(subj)
+    set userApp to my frontPid()
+    try
+        my pasteInFront(subj)
+        my bringBack(userApp)
+    on error e
+        my bringBack(userApp)
+        error e
+    end try
+end pasteIntoMail
+
+on pasteInFront(subj)
     tell application "Mail" to activate
     tell application "System Events" to tell process "Mail"
         set cw to missing value
@@ -329,8 +352,8 @@ on pasteIntoMail(subj)
         if not (enabled of pasteItem) then error "Mail's Paste menu item is disabled; nothing was pasted"
         perform action "AXPress" of pasteItem
     end tell
-    delay 1.0
-end pasteIntoMail
+    delay 0.6
+end pasteInFront
 
 on closeAsDraft(subj)
     tell application "System Events" to tell process "Mail"
